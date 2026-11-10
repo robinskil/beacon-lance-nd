@@ -3,6 +3,8 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  # A manual run builds and keeps the archives as artifacts, with no release.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -48,7 +50,7 @@ jobs:
           import os, sys, tomllib
           m = tomllib.load(open("beacon-plugin.toml", "rb"))
           version = m["plugin"]["version"]
-          if os.environ["GITHUB_REF_NAME"] != f"v{version}":
+          if os.environ["GITHUB_REF_TYPE"] == "tag" and os.environ["GITHUB_REF_NAME"] != f"v{version}":
               sys.exit(f"tag {os.environ['GITHUB_REF_NAME']} does not match plugin.version {version}")
           native = m.get("native")
           lines = [f"PLUGIN_NATIVE={'true' if native else 'false'}"]
@@ -101,6 +103,7 @@ jobs:
   publish:
     name: Publish
     needs: build
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
