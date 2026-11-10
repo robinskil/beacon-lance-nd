@@ -64,6 +64,14 @@ jobs:
         if: ${{ env.PLUGIN_NATIVE == 'true' }}
         run: rustup update stable --no-self-update
 
+      # The build scripts of Lance compile protobuf files with protoc.
+      - name: Install protoc
+        if: ${{ env.PLUGIN_NATIVE == 'true' }}
+        uses: arduino/setup-protoc@v3
+        with:
+          version: "29.x"
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Cache Rust builds
         if: ${{ env.PLUGIN_NATIVE == 'true' }}
         uses: Swatinem/rust-cache@v2
