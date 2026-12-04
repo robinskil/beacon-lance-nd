@@ -15,7 +15,7 @@ use futures::{StreamExt, TryStreamExt, stream};
 use lance::Dataset;
 use lance::table::format::Fragment;
 
-use crate::flatten::flatten;
+use crate::flatten::FlatBatches;
 use crate::schema::Column;
 
 /// The fragments of one shard that a partition reads.
@@ -38,6 +38,26 @@ pub struct LanceNdPartition {
     pub schema: SchemaRef,
     /// The source of each field of `schema`.
     pub columns: Arc<[Column]>,
+    pub scan: ScanOptions,
+}
+
+/// How each Lance scan of a partition reads.
+#[derive(Clone, Copy, Debug)]
+pub struct ScanOptions {
+    /// The Lance batches that one scan decodes, and reads, ahead of its consumer.
+    pub read_ahead: usize,
+    /// The most rows in one Lance batch. Lance decodes and copies each batch whole.
+    pub batch_rows: usize,
+}
+
+impl Default for ScanOptions {
+    // The partitions give the parallel work, so each scan reads one large row at a time.
+    fn default() -> Self {
+        Self {
+            read_ahead: 1,
+            batch_rows: 1,
+        }
+    }
 }
 
 impl fmt::Debug for LanceNdPartition {
@@ -62,6 +82,7 @@ fn read_part(
     schema: SchemaRef,
     columns: Arc<[Column]>,
     batch_size: usize,
+    scan: ScanOptions,
 ) -> BoxStream<'static, Result<RecordBatch>> {
     let dataset = Arc::clone(&part.dataset);
     let fragments = part.fragments.clone();
@@ -71,7 +92,10 @@ fn read_part(
     let rows = stream::once(async move {
         let mut scanner = lance_nd::scan(&dataset)
             .project(&read.iter().map(String::as_str).collect::<Vec<_>>())
-            .fragments(fragments);
+            .fragments(fragments)
+            .batch_size(scan.batch_rows)
+            .decode_parallelism(scan.read_ahead)
+            .batch_readahead(scan.read_ahead);
         if let Some(filter) = filter {
             scanner = scanner.filter_expr(filter);
         }
@@ -80,11 +104,21 @@ fn read_part(
     })
     .try_flatten();
     let shard = Arc::clone(&name);
-    rows.map(move |row| row.and_then(|row| flatten(&row, &schema, &columns, &name, batch_size)))
-        .map_ok(|batches| stream::iter(batches.into_iter().map(Ok)))
-        .try_flatten()
-        .map_err(move |e: DataFusionError| e.context(format!("lance-nd table {shard}")))
-        .boxed()
+    rows.map(move |row| {
+        row.and_then(|row| {
+            FlatBatches::try_new(
+                row,
+                Arc::clone(&schema),
+                Arc::clone(&columns),
+                Arc::clone(&name),
+                batch_size,
+            )
+        })
+    })
+    .map_ok(stream::iter)
+    .try_flatten()
+    .map_err(move |e: DataFusionError| e.context(format!("lance-nd table {shard}")))
+    .boxed()
 }
 
 impl PartitionStream for LanceNdPartition {
@@ -103,6 +137,7 @@ impl PartitionStream for LanceNdPartition {
                     Arc::clone(&self.schema),
                     Arc::clone(&self.columns),
                     batch_size,
+                    self.scan,
                 )
             })
             .collect();

@@ -4,6 +4,7 @@ mod filter;
 #[cfg(test)]
 mod fixture;
 mod flatten;
+mod location;
 mod schema;
 mod shard;
 mod stream;

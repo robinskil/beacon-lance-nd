@@ -18,6 +18,7 @@ use beacon_plugin_sdk::datafusion::common::{
 };
 use beacon_plugin_sdk::datafusion::datasource::TableType as DfTableType;
 use beacon_plugin_sdk::datafusion::logical_expr::execution_props::ExecutionProps;
+use beacon_plugin_sdk::datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
 use beacon_plugin_sdk::datafusion::logical_expr::{
     CreateExternalTable, Expr, TableProviderFilterPushDown,
 };
@@ -30,18 +31,33 @@ use beacon_plugin_sdk::table_type::{TableType, table_option};
 use futures::{StreamExt, TryStreamExt, stream};
 use lance::Dataset;
 use lance::dataset::builder::DatasetBuilder;
+use lance::io::ObjectStoreRegistry;
+use lance::session::Session as LanceSession;
 use lance::table::format::Fragment;
 
 use crate::filter::to_lance;
+use crate::location::lance_uri;
 use crate::schema::{Column, SHARD_COLUMN, WIDEN_TYPES, merge_schemas, table_schema};
 use crate::shard::{expand, has_wildcard};
-use crate::stream::{LanceNdPartition, ShardPart};
+use crate::stream::{LanceNdPartition, ScanOptions, ShardPart};
 
 /// The most shards that a CREATE or a scan opens at the same time.
 const OPEN_AT_ONCE: usize = 16;
 
 /// The option key for the number of scan partitions.
 const PARTITIONS: &str = "partitions";
+
+/// The option key for the Lance metadata cache of one scan, in MiB.
+const METADATA_CACHE_MB: &str = "metadata_cache_mb";
+
+/// The default Lance metadata cache of one scan, in MiB.
+const DEFAULT_METADATA_CACHE_MB: usize = 64;
+
+/// The option key for the Lance batches that each scan reads ahead.
+const READ_AHEAD: &str = "read_ahead";
+
+/// The option key for the most rows in one Lance batch.
+const BATCH_ROWS: &str = "batch_rows";
 
 /// Makes the table of each `CREATE EXTERNAL TABLE ... STORED AS lance_nd`.
 #[derive(Debug)]
@@ -51,18 +67,20 @@ struct LanceNdFactory;
 impl TableProviderFactory for LanceNdFactory {
     async fn create(
         &self,
-        _state: &dyn Session,
+        state: &dyn Session,
         cmd: &CreateExternalTable,
     ) -> Result<Arc<dyn TableProvider>> {
         if !cmd.schema.fields().is_empty() {
             return plan_err!("lance_nd infers its columns from the table; remove the column list");
         }
-        let partitions = match table_option(cmd, PARTITIONS) {
-            None => None,
-            Some(text) => match text.parse::<usize>() {
-                Ok(count) if (1..=512).contains(&count) => Some(count),
-                _ => return plan_err!("lance_nd: {PARTITIONS} must be 1 to 512, not `{text}`"),
-            },
+        let partitions = number_option(cmd, PARTITIONS, 1, 512)?;
+        let metadata_cache = number_option(cmd, METADATA_CACHE_MB, 0, 1 << 20)?
+            .unwrap_or(DEFAULT_METADATA_CACHE_MB)
+            << 20;
+        let defaults = ScanOptions::default();
+        let scan = ScanOptions {
+            read_ahead: number_option(cmd, READ_AHEAD, 1, 16)?.unwrap_or(defaults.read_ahead),
+            batch_rows: number_option(cmd, BATCH_ROWS, 1, 1024)?.unwrap_or(defaults.batch_rows),
         };
         let widen_types = match table_option(cmd, WIDEN_TYPES).map(|t| t.to_ascii_lowercase()) {
             None => false,
@@ -72,15 +90,17 @@ impl TableProviderFactory for LanceNdFactory {
                 return plan_err!("lance_nd: {WIDEN_TYPES} must be true or false, not `{text}`");
             }
         };
-        let location = cmd.location.clone();
+        let location = cmd.locations[0].clone();
         let storage = storage_options(&cmd.options);
         let sharded = has_wildcard(&location);
-        let found = expand(&location, &storage).await?;
+        let found = expand(&lance_uri(state, &location)?, &storage).await?;
+        let session = lance_session(metadata_cache);
         let schemas: Vec<(String, SchemaRef, Vec<Column>)> = stream::iter(found.clone())
             .map(|(name, uri)| {
                 let storage = storage.clone();
+                let session = Arc::clone(&session);
                 async move {
-                    let dataset = open(&uri, &storage).await?;
+                    let dataset = open(&uri, &storage, session).await?;
                     let (schema, columns) =
                         table_schema(&dataset).map_err(|e| e.context(format!("table `{uri}`")))?;
                     Ok::<_, DataFusionError>((name, schema, columns))
@@ -115,7 +135,25 @@ impl TableProviderFactory for LanceNdFactory {
             schema: Arc::new(Schema::new(fields)),
             columns: columns.into(),
             partitions,
+            metadata_cache,
+            scan,
         }))
+    }
+}
+
+/// The whole number of option `key`, from `min` to `max`. `None` when the option is absent.
+fn number_option(
+    cmd: &CreateExternalTable,
+    key: &str,
+    min: usize,
+    max: usize,
+) -> Result<Option<usize>> {
+    match table_option(cmd, key) {
+        None => Ok(None),
+        Some(text) => match text.parse::<usize>() {
+            Ok(value) if (min..=max).contains(&value) => Ok(Some(value)),
+            _ => plan_err!("lance_nd: {key} must be {min} to {max}, not `{text}`"),
+        },
     }
 }
 
@@ -138,6 +176,9 @@ pub struct LanceNdTable {
     schema: SchemaRef,
     columns: Arc<[Column]>,
     partitions: Option<usize>,
+    /// The Lance metadata cache of one scan, in bytes.
+    metadata_cache: usize,
+    scan: ScanOptions,
 }
 
 impl fmt::Debug for LanceNdTable {
@@ -188,10 +229,13 @@ impl TableProvider for LanceNdTable {
             false => self.shards.iter().collect(),
         };
         let uris: Vec<String> = shards.iter().map(|shard| shard.uri.clone()).collect();
+        // All shards and partitions of the scan share one cache, freed when the query ends.
+        let session = lance_session(self.metadata_cache);
         let datasets: Vec<Arc<Dataset>> = stream::iter(uris)
             .map(|uri| {
                 let storage = self.storage.clone();
-                async move { open(&uri, &storage).await.map(Arc::new) }
+                let session = Arc::clone(&session);
+                async move { open(&uri, &storage, session).await.map(Arc::new) }
             })
             .buffered(OPEN_AT_ONCE)
             .try_collect()
@@ -253,6 +297,7 @@ impl TableProvider for LanceNdTable {
                     parts: own,
                     schema: Arc::clone(&schema),
                     columns: Arc::clone(&columns),
+                    scan: self.scan,
                 }) as Arc<dyn PartitionStream>
             })
             .collect();
@@ -289,6 +334,7 @@ fn selected<'a>(shards: &'a [Shard], filters: &[&Expr]) -> Result<Vec<&'a Shard>
     let batch = RecordBatch::try_new(Arc::new(schema.clone()), vec![Arc::new(names)])?;
     let df_schema = DFSchema::try_from(schema)?;
     let props = ExecutionProps::new();
+    let planning = PhysicalPlanningContext::default();
     let mut keep = vec![true; shards.len()];
     for filter in filters {
         let filter = (*filter)
@@ -300,7 +346,7 @@ fn selected<'a>(shards: &'a [Shard], filters: &[&Expr]) -> Result<Vec<&'a Shard>
                 e => Ok(Transformed::no(e)),
             })?
             .data;
-        let result = create_physical_expr(&filter, &df_schema, &props)?
+        let result = create_physical_expr(&filter, &df_schema, &props, &planning)?
             .evaluate(&batch)?
             .into_array(batch.num_rows())?;
         let result = result.as_boolean();
@@ -351,15 +397,39 @@ pub fn storage_options(options: &HashMap<String, String>) -> HashMap<String, Str
     options
         .iter()
         .map(|(key, value)| (key.strip_prefix("format.").unwrap_or(key), value))
-        .filter(|(key, _)| *key != PARTITIONS && *key != WIDEN_TYPES)
+        .filter(|(key, _)| {
+            ![
+                PARTITIONS,
+                WIDEN_TYPES,
+                METADATA_CACHE_MB,
+                READ_AHEAD,
+                BATCH_ROWS,
+            ]
+            .contains(key)
+        })
         .map(|(key, value)| (key.to_string(), value.clone()))
         .collect()
 }
 
+/// A Lance session whose metadata cache holds at most `metadata_cache` bytes.
+fn lance_session(metadata_cache: usize) -> Arc<LanceSession> {
+    // lance-nd uses no Lance index, so the index cache gets the same small limit.
+    Arc::new(LanceSession::new(
+        metadata_cache,
+        metadata_cache,
+        Arc::new(ObjectStoreRegistry::default()),
+    ))
+}
+
 /// Opens the latest version of the Lance table at `uri`.
-async fn open(uri: &str, storage: &HashMap<String, String>) -> Result<Dataset> {
+async fn open(
+    uri: &str,
+    storage: &HashMap<String, String>,
+    session: Arc<LanceSession>,
+) -> Result<Dataset> {
     DatasetBuilder::from_uri(uri)
         .with_storage_options(storage.clone())
+        .with_session(session)
         .load()
         .await
         .map_err(|e| plan_datafusion_err!("lance_nd: cannot open `{uri}`: {e}"))
@@ -443,6 +513,59 @@ mod tests {
         );
         let error = create(&sql).await;
         assert!(error.contains("must be 1 to 512"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn metadata_cache_must_be_a_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = write_fixture(dir.path()).await;
+        let sql = format!(
+            "CREATE EXTERNAL TABLE t STORED AS lance_nd LOCATION '{uri}'              OPTIONS ('metadata_cache_mb' 'big')"
+        );
+        let error = create(&sql).await;
+        assert!(error.contains("metadata_cache_mb must be 0 to"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn without_metadata_cache_gives_the_same_result() {
+        let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let cached = table(&one, "").await;
+        let uncached = table(&two, "OPTIONS ('metadata_cache_mb' '0', 'partitions' '3')").await;
+        let sql = "SELECT sum(temperature) FROM t";
+        assert_eq!(number(&cached, sql).await, number(&uncached, sql).await);
+    }
+
+    #[tokio::test]
+    async fn scan_options_must_be_in_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = write_fixture(dir.path()).await;
+        for (option, expected) in [
+            ("'read_ahead' '0'", "read_ahead must be 1 to 16, not `0`"),
+            (
+                "'batch_rows' '2000'",
+                "batch_rows must be 1 to 1024, not `2000`",
+            ),
+        ] {
+            let sql = format!(
+                "CREATE EXTERNAL TABLE t STORED AS lance_nd LOCATION '{uri}' OPTIONS ({option})"
+            );
+            let error = create(&sql).await;
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn scan_options_give_the_same_result() {
+        let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let default = table(&one, "").await;
+        let other = table(&two, "OPTIONS ('read_ahead' '4', 'batch_rows' '2')").await;
+        for sql in ["SELECT sum(temperature) FROM t", "SELECT count(*) FROM t"] {
+            assert_eq!(
+                number(&default, sql).await,
+                number(&other, sql).await,
+                "{sql}"
+            );
+        }
     }
 
     /// A session with table `t` over the fixture, with `options` as the OPTIONS clause.
@@ -641,6 +764,7 @@ mod tests {
             ("format.aws_region".to_string(), "eu-west-1".to_string()),
             ("format.partitions".to_string(), "4".to_string()),
             ("format.widen_types".to_string(), "true".to_string()),
+            ("format.metadata_cache_mb".to_string(), "16".to_string()),
             ("aws_endpoint".to_string(), "http://minio:9000".to_string()),
         ]);
         let storage = storage_options(&options);

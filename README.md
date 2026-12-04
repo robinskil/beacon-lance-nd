@@ -9,31 +9,37 @@ Beacon reads each lance-nd row as flat rows: one flat row for each cell of the r
 An admin installs the plugin from a GitHub release:
 
 ```sql
-INSTALL lance_nd FROM 'github:robinskil/beacon-lance-nd@v0.1.0'
+INSTALL lance_nd FROM 'github:robinskil/beacon-lance-nd@v0.2.0'
 ```
 
-`BEACON_PLUGINS=lance_nd=github:robinskil/beacon-lance-nd@v0.1.0` installs the plugin at server start.
+`BEACON_PLUGINS=lance_nd=github:robinskil/beacon-lance-nd@v0.2.0` installs the plugin at server start.
+Version 0.2.0 needs Beacon 2.1.0-rc4 or later. Version 0.1.0 needs Beacon 2.1.0-rc2.
 `SELECT * FROM beacon.system.plugins` shows the installed plugins. `UNINSTALL lance_nd` removes the plugin.
 
 ## Read a lance-nd table
 
 ```sql
-CREATE EXTERNAL TABLE obs STORED AS lance_nd LOCATION '/data/obs.lance';
+CREATE EXTERNAL TABLE obs STORED AS lance_nd LOCATION 'obs.lance';
 SELECT time, lat, sst, "sst.units" FROM obs WHERE ".id" = 'a' AND sst > 290;
 ```
 
 ### Locations
 
-`LOCATION` is the URI of the lance-nd table.
+`LOCATION` is the URI of the lance-nd table. Beacon resolves it, with the same rule as for its own table types.
 
 | Store | `LOCATION` |
 | --- | --- |
-| Local disk | `/data/obs.lance` or `file:///data/obs.lance`. A relative path is relative to the working directory of the Beacon server. |
+| Datasets store of Beacon | `obs.lance`, `/obs.lance` or `datasets://obs.lance`. Each form is a path in the datasets store, for example `/beacon/data/datasets/obs.lance`. |
+| Local datasets directory | `file:///obs.lance`. A Beacon with an S3 datasets store refuses this form. |
 | Amazon S3, or a store that is compatible with S3, such as MinIO | `s3://bucket/path/obs.lance` |
 | Azure Blob Storage | `az://container/path/obs.lance` |
 | Google Cloud Storage | `gs://bucket/path/obs.lance` |
 
-Each `OPTIONS` key, except `partitions`, goes to Lance as a storage option.
+An absolute path is also a path in the datasets store. Do not use the full path on the disk of the server.
+
+Lance reads the datasets store itself, not through Beacon. For an S3 datasets store, Lance gets the credentials from `OPTIONS` or from the environment, not from Beacon.
+
+Each `OPTIONS` key, except `partitions`, `widen_types`, `metadata_cache_mb`, `read_ahead` and `batch_rows`, goes to Lance as a storage option.
 If a key is not in `OPTIONS`, Lance reads it from the environment variables of the Beacon server: `AWS_*`, `AZURE_*` and `GOOGLE_*`.
 Use environment variables for secrets. Then the keys are not in the SQL text.
 
@@ -87,8 +93,8 @@ See [object_store](https://docs.rs/object_store/0.13.2/object_store/) for all ke
 A wildcard in the last path segment of `LOCATION` reads many lance-nd tables as one table. Each matching table is a shard.
 
 ```sql
--- Each directory in /data/argo that ends in .lance is a shard.
-CREATE EXTERNAL TABLE argo STORED AS lance_nd LOCATION '/data/argo/*.lance';
+-- Each directory in the folder argo of the datasets store that ends in .lance is a shard.
+CREATE EXTERNAL TABLE argo STORED AS lance_nd LOCATION 'argo/*.lance';
 
 -- Object stores work the same. The storage options apply to the listing and to each shard.
 CREATE EXTERNAL TABLE argo STORED AS lance_nd LOCATION 's3://bucket/argo/dac_*.lance'
@@ -123,7 +129,7 @@ Shards let each writer write its own table, for example one table for each data 
 By default, a column must have the same type in each shard. Set `widen_types` to read a column with different types as one wider type. The wider type holds each value with no loss.
 
 ```sql
-CREATE EXTERNAL TABLE argo STORED AS lance_nd LOCATION '/data/argo/*.lance'
+CREATE EXTERNAL TABLE argo STORED AS lance_nd LOCATION 'argo/*.lance'
 OPTIONS ('widen_types' 'true');
 ```
 
@@ -239,9 +245,14 @@ Beacon applies all filters again on the flat rows, so the result is always corre
 | --- | --- | --- |
 | `partitions` | The `target_partitions` of the session | The number of scan partitions, from 1 to 512. The plugin divides the Lance fragments between the partitions. |
 | `widen_types` | `false` | `true` or `false`. With `true`, a column with different types in two shards gets one wider type. See [Different types in shards](#different-types-in-shards). |
+| `metadata_cache_mb` | `64` | The Lance metadata cache of one scan, in MiB, from 0 to 1048576. All shards and partitions of the scan share it. The plugin frees it when the query ends. A larger cache uses more memory. |
+| `read_ahead` | `1` | The Lance batches that each partition decodes ahead of the query, from 1 to 16. A higher value can make a scan faster on slow storage, for example S3, or with few partitions. Each step uses more memory. |
+| `batch_rows` | `1` | The most rows in one Lance batch, from 1 to 1024. Lance decodes and copies each batch whole, so a table of large rows needs few. Use a higher value for a table of many small rows, for example rows of a few KiB. |
+
+Memory of a scan: Lance decodes the selected columns of `read_ahead` batches in each partition at the same time. So the memory grows with the number of partitions, the number of selected columns, `read_ahead`, `batch_rows` and the size of one row. To use less memory, select fewer columns, set fewer `partitions`, or write the table with smaller chunks.
 
 ```sql
-CREATE EXTERNAL TABLE obs STORED AS lance_nd LOCATION '/data/obs.lance' OPTIONS ('partitions' '8');
+CREATE EXTERNAL TABLE obs STORED AS lance_nd LOCATION 'obs.lance' OPTIONS ('partitions' '8');
 ```
 
 ### Table versions
@@ -252,7 +263,7 @@ Each query reads the latest version of the table.
 ## Limits
 
 - The plugin reads lance-nd tables. It does not write them. `INSERT INTO` and `COPY TO` are not available.
-- The plugin reads lance-nd tables of format 1: tables that lance-nd 0.1.0 or later wrote. An older table gives the error `the table has no lance_nd:format key`. Write such a table again with lance-nd 0.1.0 or later.
+- The plugin reads lance-nd tables of format 1 and 2: tables that lance-nd 0.1.0 or later wrote. An older table gives the error `the table has no lance_nd:format key`. Write such a table again with lance-nd 0.1.0 or later.
 - The plugin keeps the selected variables of one lance-nd row in memory after it flattens the row. Large rows need much memory.
 - Each query opens each selected shard. Thousands of shards on an object store make each query slower.
 - A query reads the selected variables of each row. An attribute column of a variable, for example `"sst.units"`, also reads the values of that variable.

@@ -1,9 +1,11 @@
 //! Flattens one nd record batch onto the grid of its selected variables: one flat row per cell.
 
+use std::sync::Arc;
+
 use beacon_plugin_sdk::datafusion::arrow::array::{
-    ArrayRef, RecordBatch, RecordBatchOptions, new_null_array,
+    ArrayRef, RecordBatch, RecordBatchOptions, UInt64Array, new_null_array,
 };
-use beacon_plugin_sdk::datafusion::arrow::compute::cast;
+use beacon_plugin_sdk::datafusion::arrow::compute::{cast, take};
 use beacon_plugin_sdk::datafusion::arrow::datatypes::{Field, SchemaRef};
 use beacon_plugin_sdk::datafusion::common::{DataFusionError, Result, ScalarValue, exec_err};
 use nd_arrow_array::{Dimension, Dimensions, NdArrowArray, NdRecordBatch};
@@ -12,6 +14,7 @@ use crate::schema::Column;
 
 /// The flat rows of `row` for the projected `schema` and `columns`, in batches of at most
 /// `batch_size` rows. `shard` is the value of a [`Column::Shard`]. See [`grid`] for the grid.
+#[cfg(test)]
 pub fn flatten(
     row: &NdRecordBatch,
     schema: &SchemaRef,
@@ -19,21 +22,154 @@ pub fn flatten(
     shard: &str,
     batch_size: usize,
 ) -> Result<Vec<RecordBatch>> {
-    let grid = grid(row, columns)?;
-    let cells = grid.num_elements();
-    let arrays = schema
-        .fields()
+    FlatBatches::try_new(
+        row.clone(),
+        schema.clone(),
+        columns.into(),
+        shard.into(),
+        batch_size,
+    )?
+    .collect()
+}
+
+/// The flat batches of one nd record batch. Each batch is made when it is read, from its own
+/// cells only, so a large row never has a full flat copy in memory.
+pub struct FlatBatches {
+    row: NdRecordBatch,
+    schema: SchemaRef,
+    columns: Arc<[Column]>,
+    shard: Arc<str>,
+    grid: Dimensions,
+    cells: usize,
+    batch_size: usize,
+    offset: usize,
+}
+
+impl FlatBatches {
+    pub fn try_new(
+        row: NdRecordBatch,
+        schema: SchemaRef,
+        columns: Arc<[Column]>,
+        shard: Arc<str>,
+        batch_size: usize,
+    ) -> Result<Self> {
+        let grid = grid(&row, &columns)?;
+        let cells = grid.num_elements();
+        Ok(Self {
+            row,
+            schema,
+            columns,
+            shard,
+            grid,
+            cells,
+            batch_size: batch_size.max(1),
+            offset: 0,
+        })
+    }
+
+    /// The batch of the cells from `offset`, `len` cells long.
+    fn batch(&self, offset: usize, len: usize) -> Result<RecordBatch> {
+        let arrays = self
+            .schema
+            .fields()
+            .iter()
+            .zip(self.columns.iter())
+            .map(|(field, column)| self.column(field, column, offset, len))
+            .collect::<Result<Vec<_>>>()?;
+        let options = RecordBatchOptions::new().with_row_count(Some(len));
+        Ok(RecordBatch::try_new_with_options(
+            self.schema.clone(),
+            arrays,
+            &options,
+        )?)
+    }
+
+    /// The values of one column on the cells from `offset`, `len` cells long.
+    fn column(
+        &self,
+        field: &Field,
+        column: &Column,
+        offset: usize,
+        len: usize,
+    ) -> Result<ArrayRef> {
+        let row = &self.row;
+        let array = match column {
+            Column::Variable(name) => match row.column_by_name(name) {
+                Some(array) => cells(array, &self.grid, offset, len)?,
+                None => return Ok(new_null_array(field.data_type(), len)),
+            },
+            Column::Shard => {
+                ScalarValue::Utf8(Some(self.shard.to_string())).to_array_of_size(len)?
+            }
+            Column::Attribute(key) => match row.attributes().get(key) {
+                Some(value) => ScalarValue::try_from_array(value, 0)?.to_array_of_size(len)?,
+                None => return Ok(new_null_array(field.data_type(), len)),
+            },
+            Column::VariableAttribute { variable, key } => {
+                let value = row
+                    .column_by_name(variable)
+                    .and_then(|array| array.attributes().get(key));
+                match value {
+                    Some(value) => ScalarValue::try_from_array(value, 0)?.to_array_of_size(len)?,
+                    None => return Ok(new_null_array(field.data_type(), len)),
+                }
+            }
+        };
+        // A row can store a narrower type than the table, for example a smaller string type.
+        if array.data_type() == field.data_type() {
+            Ok(array)
+        } else {
+            Ok(cast(&array, field.data_type())?)
+        }
+    }
+}
+
+impl Iterator for FlatBatches {
+    type Item = Result<RecordBatch>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        // A grid of no cells still gives no batch; a grid with no axes is one cell.
+        if self.offset >= self.cells {
+            return None;
+        }
+        let len = self.batch_size.min(self.cells - self.offset);
+        let batch = self.batch(self.offset, len);
+        self.offset += len;
+        Some(batch)
+    }
+}
+
+/// The values of `array` broadcast onto `grid`, for the cells from `offset`, `len` cells long.
+///
+/// Axes align by name, as in `broadcast_to`. An array on the grid gives a slice with no copy.
+fn cells(array: &NdArrowArray, grid: &Dimensions, offset: usize, len: usize) -> Result<ArrayRef> {
+    if array.dims() == grid {
+        return Ok(array.values().slice(offset, len));
+    }
+    array
+        .dims()
+        .check_broadcast_to(grid)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let source = array.dims().c_strides();
+    let grid_strides = grid.c_strides();
+    // For each grid axis: its stride in the grid, its size, and its stride in `array`.
+    let axes: Vec<(usize, usize, usize)> = grid
         .iter()
-        .zip(columns)
-        .map(|(field, column)| flat_column(row, &grid, field, column, shard, cells))
-        .collect::<Result<Vec<_>>>()?;
-    let options = RecordBatchOptions::new().with_row_count(Some(cells));
-    let full = RecordBatch::try_new_with_options(schema.clone(), arrays, &options)?;
-    let batch_size = batch_size.max(1);
-    Ok((0..cells)
-        .step_by(batch_size)
-        .map(|offset| full.slice(offset, batch_size.min(cells - offset)))
-        .collect())
+        .zip(grid_strides)
+        .map(|(dim, stride)| {
+            let from = match array.dims().position(dim.name()) {
+                Some(axis) if array.dims().as_slice()[axis].size() == dim.size() => source[axis],
+                _ => 0,
+            };
+            (stride, dim.size(), from)
+        })
+        .collect();
+    let indices = UInt64Array::from_iter_values((offset..offset + len).map(|cell| {
+        axes.iter()
+            .map(|(stride, size, from)| (cell / stride % size * from) as u64)
+            .sum::<u64>()
+    }));
+    Ok(take(array.values().as_ref(), &indices, None)?)
 }
 
 /// The grid of `row`: the dimensions of the selected variable that holds the dimensions of all
@@ -99,47 +235,6 @@ pub fn grid(row: &NdRecordBatch, columns: &[Column]) -> Result<Dimensions> {
     }
 }
 
-/// The values of one column on each of the `cells` cells of `grid`.
-fn flat_column(
-    row: &NdRecordBatch,
-    grid: &Dimensions,
-    field: &Field,
-    column: &Column,
-    shard: &str,
-    cells: usize,
-) -> Result<ArrayRef> {
-    let array = match column {
-        Column::Variable(name) => match row.column_by_name(name) {
-            Some(array) => array
-                .broadcast_to(grid)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?
-                .values()
-                .clone(),
-            None => return Ok(new_null_array(field.data_type(), cells)),
-        },
-        Column::Shard => ScalarValue::Utf8(Some(shard.to_string())).to_array_of_size(cells)?,
-        Column::Attribute(key) => match row.attributes().get(key) {
-            Some(value) => ScalarValue::try_from_array(value, 0)?.to_array_of_size(cells)?,
-            None => return Ok(new_null_array(field.data_type(), cells)),
-        },
-        Column::VariableAttribute { variable, key } => {
-            let value = row
-                .column_by_name(variable)
-                .and_then(|array| array.attributes().get(key));
-            match value {
-                Some(value) => ScalarValue::try_from_array(value, 0)?.to_array_of_size(cells)?,
-                None => return Ok(new_null_array(field.data_type(), cells)),
-            }
-        }
-    };
-    // A row can store a narrower type than the table, for example a smaller string type.
-    if array.data_type() == field.data_type() {
-        Ok(array)
-    } else {
-        Ok(cast(&array, field.data_type())?)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -189,6 +284,103 @@ mod tests {
     fn one(row: &NdRecordBatch, names: &[&str]) -> RecordBatch {
         let batches = run(row, names, 8192);
         concat_batches(&batches[0].schema(), &batches).unwrap()
+    }
+
+    /// A row on the grid (x=3, y=4) with variables in other axis orders and with a size-1 axis.
+    fn mixed_row() -> NdRecordBatch {
+        let nd = |values: Vec<f32>, dims: &[(&str, usize)]| {
+            NdArrowArray::try_new(
+                Arc::new(Float32Array::from(values)),
+                Dimensions::try_new(dims.iter().copied()).unwrap(),
+            )
+            .unwrap()
+        };
+        let columns = vec![
+            (
+                "grid",
+                nd((0..12).map(|i| i as f32).collect(), &[("x", 3), ("y", 4)]),
+            ),
+            (
+                "swapped",
+                nd(
+                    (0..12).map(|i| 100.0 + i as f32).collect(),
+                    &[("y", 4), ("x", 3)],
+                ),
+            ),
+            (
+                "one_x",
+                nd(
+                    (0..4).map(|i| 200.0 + i as f32).collect(),
+                    &[("x", 1), ("y", 4)],
+                ),
+            ),
+            ("only_x", nd(vec![300.0, 301.0, 302.0], &[("x", 3)])),
+        ];
+        let fields: Vec<Field> = columns
+            .iter()
+            .map(|(name, a)| Field::new(*name, a.data_type().clone(), true))
+            .collect();
+        let arrays = columns.into_iter().map(|(_, a)| a).collect();
+        NdRecordBatch::try_new_inferred(Arc::new(Schema::new(fields)), arrays).unwrap()
+    }
+
+    #[test]
+    fn each_batch_equals_the_full_broadcast() {
+        let row = mixed_row();
+        let names = ["grid", "swapped", "one_x", "only_x"];
+        let schema = Arc::new(Schema::new(
+            names
+                .map(|n| Field::new(n, DataType::Float32, true))
+                .to_vec(),
+        ));
+        let columns: Vec<Column> = names.map(|n| Column::Variable(n.into())).to_vec();
+        let grid = grid(&row, &columns).unwrap();
+        for batch_size in [1, 5, 7, 12, 100] {
+            let batches = flatten(&row, &schema, &columns, "s", batch_size).unwrap();
+            assert!(batches.iter().all(|b| b.num_rows() <= batch_size));
+            let batch = concat_batches(&schema, &batches).unwrap();
+            for (index, name) in names.iter().enumerate() {
+                let full = row
+                    .column_by_name(name)
+                    .unwrap()
+                    .broadcast_to(&grid)
+                    .unwrap();
+                assert_eq!(
+                    batch.column(index).as_ref(),
+                    full.values().as_ref(),
+                    "{name} with batch size {batch_size}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_batch_holds_only_its_own_broadcast_cells() {
+        let n = 1000;
+        let x = NdArrowArray::try_new(
+            Arc::new(Float32Array::from_iter_values((0..n).map(|i| i as f32))),
+            Dimensions::try_new([("x", n)]).unwrap(),
+        )
+        .unwrap();
+        let grid = NdArrowArray::try_new(
+            Arc::new(Float32Array::from_iter_values((0..n * n).map(|i| i as f32))),
+            Dimensions::try_new([("x", n), ("y", n)]).unwrap(),
+        )
+        .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("x", DataType::Float32, true),
+            Field::new("grid", DataType::Float32, true),
+        ]));
+        let row = NdRecordBatch::try_new_inferred(schema.clone(), vec![x, grid]).unwrap();
+        let columns = vec![
+            Column::Variable("x".into()),
+            Column::Variable("grid".into()),
+        ];
+        let batches = flatten(&row, &schema, &columns, "s", n).unwrap();
+        assert_eq!(batches.len(), n);
+        // The full broadcast of x is 4 MB. One batch needs 4 kB.
+        let held = batches[0].column(0).get_array_memory_size();
+        assert!(held < 64 * 1024, "the first batch holds {held} bytes of x");
     }
 
     #[test]
