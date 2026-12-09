@@ -101,6 +101,7 @@ impl FlatBatches {
             Column::Shard => {
                 ScalarValue::Utf8(Some(self.shard.to_string())).to_array_of_size(len)?
             }
+            Column::Absent => return Ok(new_null_array(field.data_type(), len)),
             Column::Attribute(key) => match row.attributes().get(key) {
                 Some(value) => ScalarValue::try_from_array(value, 0)?.to_array_of_size(len)?,
                 None => return Ok(new_null_array(field.data_type(), len)),

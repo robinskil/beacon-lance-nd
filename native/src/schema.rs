@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
+use beacon_plugin_sdk::datafusion::arrow::compute::can_cast_types;
 use beacon_plugin_sdk::datafusion::arrow::datatypes::{
     DataType, Field, Fields, Schema, SchemaRef, TimeUnit,
 };
@@ -25,6 +26,8 @@ pub enum Column {
     VariableAttribute { variable: String, key: String },
     /// The shard name of a row in a sharded table.
     Shard,
+    /// A column that one shard does not give. Each value is null.
+    Absent,
 }
 
 /// The name of the shard column of a sharded table.
@@ -38,6 +41,7 @@ impl Column {
             Column::Attribute(key) => format!(".{key}"),
             Column::VariableAttribute { variable, key } => format!("{variable}.{key}"),
             Column::Shard => SHARD_COLUMN.to_string(),
+            Column::Absent => String::new(),
         }
     }
 }
@@ -100,6 +104,9 @@ fn struct_child(data_type: &DataType, name: &str) -> Option<Fields> {
 
 /// The table option that lets [`merge_schemas`] widen the type of a column.
 pub const WIDEN_TYPES: &str = "widen_types";
+
+/// The table option for a column whose types have no wider type: `fail` or `take_first`.
+pub const ON_CONFLICT: &str = "type_widening_on_conflict";
 
 /// The type that holds the values of both `a` and `b` with no loss, or `None`.
 pub fn widen(a: &DataType, b: &DataType) -> Option<DataType> {
@@ -192,17 +199,18 @@ fn float_bits_type(bits: u32) -> Option<DataType> {
 /// columns. Within each group (variables, attributes of variables, global attributes), the
 /// columns keep the order of first appearance. Each field is nullable, because a column can be
 /// absent in a shard. With `widen_types`, a column with two types gets the type of [`widen`] when it
-/// has one.
+/// has one. `take_first` also widens, and a column with no wider type keeps its type.
 pub fn merge_schemas(
     shards: &[(String, SchemaRef, Vec<Column>)],
     widen_types: bool,
+    take_first: bool,
 ) -> Result<(SchemaRef, Vec<Column>)> {
     // Per group: the column, its type and the first shard that has it.
     let mut groups: [Vec<(Column, DataType, &str)>; 3] = Default::default();
     let group = |column: &Column| match column {
         Column::Variable(_) => 0,
         Column::VariableAttribute { .. } => 1,
-        Column::Attribute(_) | Column::Shard => 2,
+        Column::Attribute(_) | Column::Shard | Column::Absent => 2,
     };
     // The group and the position of each column name. A table can have 100,000 columns.
     let mut places: HashMap<String, (usize, usize)> = HashMap::new();
@@ -232,14 +240,20 @@ pub fn merge_schemas(
                     );
                 }
                 Some((_, data_type, first)) if data_type != field.data_type() => {
-                    match (widen(data_type, field.data_type()), widen_types) {
+                    match (
+                        widen(data_type, field.data_type()),
+                        widen_types || take_first,
+                    ) {
                         (Some(wider), true) => *data_type = wider,
+                        _ if take_first => {}
                         (wider, _) => {
                             let hint = match wider {
                                 Some(wider) => format!(
                                     ". Set OPTIONS ('{WIDEN_TYPES}' 'true') to read both as {wider}"
                                 ),
-                                None => String::new(),
+                                None => format!(
+                                    ". Set OPTIONS ('{ON_CONFLICT}' 'take_first') to keep {data_type}"
+                                ),
                             };
                             return plan_err!(
                                 "lance_nd: column `{}` is {data_type} in shard {first} and {} in shard {shard}{hint}",
@@ -260,6 +274,35 @@ pub fn merge_schemas(
         .collect();
     let columns = merged.into_iter().map(|(c, _, _)| c).collect();
     Ok((Arc::new(Schema::new(fields)), columns))
+}
+
+/// For each shard, the columns whose type the table type of `merged` does not hold with no loss.
+/// The value is `true` when Arrow can cast the column to the table type. A scan casts such a
+/// column, and a value with no cast result is null. The other columns read as null.
+pub fn conflict_columns(
+    shards: &[(String, SchemaRef, Vec<Column>)],
+    merged: &Schema,
+) -> Vec<HashMap<String, bool>> {
+    let types: HashMap<&str, &DataType> = merged
+        .fields()
+        .iter()
+        .map(|f| (f.name().as_str(), f.data_type()))
+        .collect();
+    shards
+        .iter()
+        .map(|(_, schema, _)| {
+            schema
+                .fields()
+                .iter()
+                .filter_map(|field| {
+                    let own = field.data_type();
+                    let table = *types.get(field.name().as_str())?;
+                    let conflict = own != table && widen(own, table).as_ref() != Some(table);
+                    conflict.then(|| (field.name().clone(), can_cast_types(own, table)))
+                })
+                .collect()
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -352,7 +395,7 @@ mod tests {
                 (global("station"), DataType::Utf8),
             ],
         );
-        let (schema, columns) = merge_schemas(&[a, b], false).unwrap();
+        let (schema, columns) = merge_schemas(&[a, b], false, false).unwrap();
         let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
         assert_eq!(
             names,
@@ -379,16 +422,73 @@ mod tests {
             shard(name, columns)
         };
         let start = std::time::Instant::now();
-        let (schema, _) = merge_schemas(&[columns("a"), columns("b")], false).unwrap();
+        let (schema, _) = merge_schemas(&[columns("a"), columns("b")], false, false).unwrap();
         assert_eq!(schema.fields().len(), 20_000);
         assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn take_first_keeps_the_type_of_the_first_shard() {
+        let a = shard(
+            "a.lance",
+            vec![(var("x"), DataType::Float32), (var("y"), DataType::Utf8)],
+        );
+        let b = shard(
+            "b.lance",
+            vec![(var("x"), DataType::Utf8), (var("y"), DataType::Utf8)],
+        );
+        let shards = [a, b];
+        let (schema, _) = merge_schemas(&shards, false, true).unwrap();
+        assert_eq!(schema.field(0).data_type(), &DataType::Float32);
+        let conflicts = conflict_columns(&shards, &schema);
+        assert!(conflicts[0].is_empty());
+        // Arrow casts text to a float.
+        assert_eq!(conflicts[1], HashMap::from([("x".to_string(), true)]));
+    }
+
+    #[test]
+    fn take_first_widens_when_a_wider_type_exists() {
+        let a = shard("a.lance", vec![(var("x"), DataType::Float32)]);
+        let b = shard("b.lance", vec![(var("x"), DataType::Utf8)]);
+        let c = shard("c.lance", vec![(var("x"), DataType::Float64)]);
+        let shards = [a, b, c];
+        let (schema, _) = merge_schemas(&shards, false, true).unwrap();
+        assert_eq!(schema.field(0).data_type(), &DataType::Float64);
+        let conflicts = conflict_columns(&shards, &schema);
+        assert!(conflicts[0].is_empty() && conflicts[2].is_empty());
+        assert_eq!(conflicts[1].get("x"), Some(&true));
+    }
+
+    #[test]
+    fn a_type_with_no_cast_is_marked() {
+        let time = DataType::Timestamp(TimeUnit::Second, None);
+        let a = shard("a.lance", vec![(var("x"), DataType::Boolean)]);
+        let b = shard("b.lance", vec![(var("x"), time)]);
+        let shards = [a, b];
+        let (schema, _) = merge_schemas(&shards, false, true).unwrap();
+        assert_eq!(schema.field(0).data_type(), &DataType::Boolean);
+        let conflicts = conflict_columns(&shards, &schema);
+        assert_eq!(conflicts[1].get("x"), Some(&false));
+    }
+
+    #[test]
+    fn real_conflict_names_the_take_first_option() {
+        let a = shard("a.lance", vec![(var("x"), DataType::Float64)]);
+        let b = shard("b.lance", vec![(var("x"), DataType::Utf8)]);
+        let error = merge_schemas(&[a, b], true, false).unwrap_err().to_string();
+        assert!(
+            error.contains("'type_widening_on_conflict' 'take_first'"),
+            "{error}"
+        );
     }
 
     #[test]
     fn type_conflict_names_both_shards() {
         let a = shard("a.lance", vec![(var("x"), DataType::Float64)]);
         let b = shard("b.lance", vec![(var("x"), DataType::Utf8)]);
-        let error = merge_schemas(&[a, b], false).unwrap_err().to_string();
+        let error = merge_schemas(&[a, b], false, false)
+            .unwrap_err()
+            .to_string();
         for part in ["`x`", "a.lance", "b.lance", "Float64", "Utf8"] {
             assert!(error.contains(part), "{part}: {error}");
         }
@@ -398,7 +498,9 @@ mod tests {
     fn source_conflict_is_an_error() {
         let a = shard("a.lance", vec![(var_attr("a", "b"), DataType::Utf8)]);
         let b = shard("b.lance", vec![(var("a.b"), DataType::Utf8)]);
-        let error = merge_schemas(&[a, b], false).unwrap_err().to_string();
+        let error = merge_schemas(&[a, b], false, false)
+            .unwrap_err()
+            .to_string();
         assert!(
             error.contains("`a.b`") && error.contains("b.lance"),
             "{error}"
@@ -452,7 +554,7 @@ mod tests {
         let a = shard("a.lance", vec![(var("x"), DataType::Int8)]);
         let b = shard("b.lance", vec![(var("x"), DataType::Int16)]);
         let c = shard("c.lance", vec![(var("x"), DataType::Int32)]);
-        let (schema, _) = merge_schemas(&[a, b, c], true).unwrap();
+        let (schema, _) = merge_schemas(&[a, b, c], true, false).unwrap();
         assert_eq!(schema.field(0).data_type(), &DataType::Int32);
     }
 
@@ -460,7 +562,7 @@ mod tests {
     fn widened_merge_keeps_real_conflicts() {
         let a = shard("a.lance", vec![(var("x"), DataType::Float64)]);
         let b = shard("b.lance", vec![(var("x"), DataType::Utf8)]);
-        let error = merge_schemas(&[a, b], true).unwrap_err().to_string();
+        let error = merge_schemas(&[a, b], true, false).unwrap_err().to_string();
         assert!(
             error.contains("a.lance") && error.contains("b.lance"),
             "{error}"
@@ -471,7 +573,9 @@ mod tests {
     fn strict_merge_names_the_option() {
         let a = shard("a.lance", vec![(var("x"), DataType::Float32)]);
         let b = shard("b.lance", vec![(var("x"), DataType::Float64)]);
-        let error = merge_schemas(&[a, b], false).unwrap_err().to_string();
+        let error = merge_schemas(&[a, b], false, false)
+            .unwrap_err()
+            .to_string();
         assert!(
             error.contains("widen_types") && error.contains("Float64"),
             "{error}"

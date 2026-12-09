@@ -29,6 +29,8 @@ pub struct ShardPart {
     pub filter: Option<Expr>,
     /// The variables of this shard that the scan reads.
     pub read: Vec<String>,
+    /// The source of each field of the projected schema in this shard.
+    pub columns: Arc<[Column]>,
 }
 
 /// Reads its shard parts one after another and flattens each row onto its grid.
@@ -36,8 +38,6 @@ pub struct LanceNdPartition {
     pub parts: Vec<ShardPart>,
     /// The projected schema.
     pub schema: SchemaRef,
-    /// The source of each field of `schema`.
-    pub columns: Arc<[Column]>,
     pub scan: ScanOptions,
 }
 
@@ -80,7 +80,6 @@ fn external(error: lance_nd::Error) -> DataFusionError {
 fn read_part(
     part: &ShardPart,
     schema: SchemaRef,
-    columns: Arc<[Column]>,
     batch_size: usize,
     scan: ScanOptions,
 ) -> BoxStream<'static, Result<RecordBatch>> {
@@ -89,6 +88,7 @@ fn read_part(
     let filter = part.filter.clone();
     let read = part.read.clone();
     let name = Arc::clone(&part.name);
+    let columns = Arc::clone(&part.columns);
     let rows = stream::once(async move {
         let mut scanner = lance_nd::scan(&dataset)
             .project(&read.iter().map(String::as_str).collect::<Vec<_>>())
@@ -131,15 +131,7 @@ impl PartitionStream for LanceNdPartition {
         let parts: Vec<_> = self
             .parts
             .iter()
-            .map(|part| {
-                read_part(
-                    part,
-                    Arc::clone(&self.schema),
-                    Arc::clone(&self.columns),
-                    batch_size,
-                    self.scan,
-                )
-            })
+            .map(|part| read_part(part, Arc::clone(&self.schema), batch_size, self.scan))
             .collect();
         let batches = stream::iter(parts).flatten();
         Box::pin(RecordBatchStreamAdapter::new(

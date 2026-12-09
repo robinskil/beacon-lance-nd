@@ -37,7 +37,9 @@ use lance::table::format::Fragment;
 
 use crate::filter::to_lance;
 use crate::location::lance_uri;
-use crate::schema::{Column, SHARD_COLUMN, WIDEN_TYPES, merge_schemas, table_schema};
+use crate::schema::{
+    Column, ON_CONFLICT, SHARD_COLUMN, WIDEN_TYPES, conflict_columns, merge_schemas, table_schema,
+};
 use crate::shard::{expand, has_wildcard};
 use crate::stream::{LanceNdPartition, ScanOptions, ShardPart};
 
@@ -90,6 +92,17 @@ impl TableProviderFactory for LanceNdFactory {
                 return plan_err!("lance_nd: {WIDEN_TYPES} must be true or false, not `{text}`");
             }
         };
+        let take_first = match table_option(cmd, ON_CONFLICT).map(|t| t.to_ascii_lowercase()) {
+            None => false,
+            Some(text) if text == "fail" => false,
+            // `keep_first` is the name of this rule in Beacon.
+            Some(text) if text == "take_first" || text == "keep_first" => true,
+            Some(text) => {
+                return plan_err!(
+                    "lance_nd: {ON_CONFLICT} must be fail or take_first, not `{text}`"
+                );
+            }
+        };
         let location = cmd.locations[0].clone();
         let storage = storage_options(&cmd.options);
         let sharded = has_wildcard(&location);
@@ -109,7 +122,8 @@ impl TableProviderFactory for LanceNdFactory {
             .buffered(OPEN_AT_ONCE)
             .try_collect()
             .await?;
-        let (schema, mut columns) = merge_schemas(&schemas, widen_types)?;
+        let (schema, mut columns) = merge_schemas(&schemas, widen_types, take_first)?;
+        let conflicts = conflict_columns(&schemas, &schema);
         let mut fields: Vec<Field> = schema.fields().iter().map(|f| f.as_ref().clone()).collect();
         if sharded {
             let reserved = schemas
@@ -126,7 +140,13 @@ impl TableProviderFactory for LanceNdFactory {
         let shards = found
             .into_iter()
             .zip(schemas)
-            .map(|((name, uri), (_, _, columns))| Shard { name, uri, columns })
+            .zip(conflicts)
+            .map(|(((name, uri), (_, _, columns)), conflicts)| Shard {
+                name,
+                uri,
+                columns,
+                conflicts,
+            })
             .collect();
         Ok(Arc::new(LanceNdTable {
             location,
@@ -165,6 +185,8 @@ pub struct Shard {
     pub uri: String,
     /// The columns of this shard at CREATE.
     pub columns: Vec<Column>,
+    /// The columns whose type the table type does not hold, and `true` when Arrow can cast them.
+    pub conflicts: HashMap<String, bool>,
 }
 
 /// A lance-nd table, or a set of shards. Each scan opens the latest version of each shard.
@@ -251,20 +273,42 @@ impl TableProvider for LanceNdTable {
         let parts: Vec<ShardPart> = shards
             .iter()
             .zip(&datasets)
-            .map(|(shard, dataset)| ShardPart {
-                name: Arc::from(shard.name.as_str()),
-                dataset: Arc::clone(dataset),
-                fragments: Vec::new(),
-                // A shard without a column of a filter does not get that filter.
-                filter: filters
-                    .iter()
-                    .filter_map(|f| to_lance(f, &shard.columns))
-                    .reduce(Expr::and),
-                read: read
-                    .iter()
-                    .filter(|name| shard.columns.contains(&Column::Variable(name.to_string())))
-                    .cloned()
-                    .collect(),
+            .map(|(shard, dataset)| {
+                // Most shards have no conflict and share the columns and the read list.
+                let (columns, read) = match shard.conflicts.is_empty() {
+                    true => (Arc::clone(&columns), read.clone()),
+                    false => {
+                        let own: Arc<[Column]> = columns
+                            .iter()
+                            .map(|column| match shard.conflicts.get(&column.name()) {
+                                // Arrow has no cast to the table type, so the column is null.
+                                Some(false) => Column::Absent,
+                                _ => column.clone(),
+                            })
+                            .collect();
+                        let read = variables_to_read(&own);
+                        (own, read)
+                    }
+                };
+                ShardPart {
+                    name: Arc::from(shard.name.as_str()),
+                    dataset: Arc::clone(dataset),
+                    fragments: Vec::new(),
+                    // Lance filters on the stored type, so a conflict column gets no filter.
+                    filter: filters
+                        .iter()
+                        .filter(|f| {
+                            let mut refs = f.column_refs().into_iter();
+                            !refs.any(|c| shard.conflicts.contains_key(&c.name))
+                        })
+                        .filter_map(|f| to_lance(f, &shard.columns))
+                        .reduce(Expr::and),
+                    read: read
+                        .into_iter()
+                        .filter(|name| shard.columns.contains(&Column::Variable(name.clone())))
+                        .collect(),
+                    columns,
+                }
             })
             .collect();
         let items: Vec<(usize, Fragment)> = datasets
@@ -296,7 +340,6 @@ impl TableProvider for LanceNdTable {
                 Arc::new(LanceNdPartition {
                     parts: own,
                     schema: Arc::clone(&schema),
-                    columns: Arc::clone(&columns),
                     scan: self.scan,
                 }) as Arc<dyn PartitionStream>
             })
@@ -383,7 +426,7 @@ fn variables_to_read(columns: &[Column]) -> Vec<String> {
         let name = match column {
             Column::Variable(name) => name,
             Column::VariableAttribute { variable, .. } => variable,
-            Column::Attribute(_) | Column::Shard => continue,
+            Column::Attribute(_) | Column::Shard | Column::Absent => continue,
         };
         if !read.contains(name) {
             read.push(name.clone());
@@ -401,6 +444,7 @@ pub fn storage_options(options: &HashMap<String, String>) -> HashMap<String, Str
             ![
                 PARTITIONS,
                 WIDEN_TYPES,
+                ON_CONFLICT,
                 METADATA_CACHE_MB,
                 READ_AHEAD,
                 BATCH_ROWS,
@@ -764,6 +808,10 @@ mod tests {
             ("format.aws_region".to_string(), "eu-west-1".to_string()),
             ("format.partitions".to_string(), "4".to_string()),
             ("format.widen_types".to_string(), "true".to_string()),
+            (
+                "format.type_widening_on_conflict".to_string(),
+                "take_first".to_string(),
+            ),
             ("format.metadata_cache_mb".to_string(), "16".to_string()),
             ("aws_endpoint".to_string(), "http://minio:9000".to_string()),
         ]);
@@ -1195,6 +1243,111 @@ mod tests {
         let sql = "SELECT count(*) FROM t WHERE temperature > 100.5";
         assert_eq!(number(&ctx, sql).await, 1.0);
         assert_eq!(scan_rows(&ctx, sql).await, 2);
+    }
+
+    /// Shards with `temperature` as Float32 (a.lance, row 0) and as text (b.lance), and `x` in both.
+    async fn conflict_shards(dir: &tempfile::TempDir) -> String {
+        use beacon_plugin_sdk::datafusion::arrow::array::{Float64Array, StringArray};
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        write_table(&path("a.lance"), vec![row0()], true).await;
+        let dims = || Dimensions::try_new([("x", 2)]).unwrap();
+        let text =
+            NdArrowArray::try_new(Arc::new(StringArray::from(vec!["7", "warm"])), dims()).unwrap();
+        let x =
+            NdArrowArray::try_new(Arc::new(Float64Array::from(vec![1.0, 2.0])), dims()).unwrap();
+        write_table(
+            &path("b.lance"),
+            vec![row(vec![("temperature", text), ("x", x)], "c")],
+            true,
+        )
+        .await;
+        format!("{}/*.lance", dir.path().to_str().unwrap())
+    }
+
+    #[tokio::test]
+    async fn take_first_casts_the_other_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let location = conflict_shards(&dir).await;
+        let sql = format!("CREATE EXTERNAL TABLE t STORED AS lance_nd LOCATION '{location}'");
+        let error = create(&sql).await;
+        assert!(error.contains("type_widening_on_conflict"), "{error}");
+        for value in ["take_first", "keep_first"] {
+            let options = format!("OPTIONS ('type_widening_on_conflict' '{value}')");
+            let ctx = shard_table(&location, &options).await;
+            let schema = ctx.table("t").await.unwrap().schema().as_arrow().clone();
+            assert_eq!(field_type(&schema, "temperature"), DataType::Float32);
+            // b.lance has the text values `7` and `warm`: 7 and null.
+            assert_eq!(
+                number(&ctx, "SELECT sum(temperature) FROM t").await,
+                66.0 + 7.0
+            );
+            let sql =
+                r#"SELECT count(*) FROM t WHERE "__shard" = 'b.lance' AND temperature IS NULL"#;
+            assert_eq!(number(&ctx, sql).await, 1.0);
+            // b.lance gets no Lance filter on temperature. Beacon filters its cast values.
+            let sql = "SELECT count(*) FROM t WHERE temperature > 5";
+            assert_eq!(number(&ctx, sql).await, 6.0 + 1.0);
+            assert_eq!(scan_rows(&ctx, sql).await, 12 + 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn take_first_widens_float_types() {
+        let dir = tempfile::tempdir().unwrap();
+        let location = mixed_type_shards(&dir).await;
+        let options = "OPTIONS ('type_widening_on_conflict' 'take_first')";
+        let ctx = shard_table(&location, options).await;
+        let schema = ctx.table("t").await.unwrap().schema().as_arrow().clone();
+        assert_eq!(field_type(&schema, "temperature"), DataType::Float64);
+        assert_eq!(
+            number(&ctx, "SELECT sum(temperature) FROM t").await,
+            66.0 + 201.0
+        );
+    }
+
+    #[tokio::test]
+    async fn take_first_reads_a_type_with_no_cast_as_null() {
+        use beacon_plugin_sdk::datafusion::arrow::array::{BooleanArray, Float64Array};
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        let dims = || Dimensions::try_new([("x", 2)]).unwrap();
+        let nd = |values: Arc<dyn Array>| NdArrowArray::try_new(values, dims()).unwrap();
+        let flag = nd(Arc::new(BooleanArray::from(vec![true, false])));
+        let x = || nd(Arc::new(Float64Array::from(vec![1.0, 2.0])));
+        let time = nd(Arc::new(TimestampNanosecondArray::from(vec![1, 2])));
+        write_table(
+            &path("a.lance"),
+            vec![row(vec![("flag", flag), ("x", x())], "a")],
+            false,
+        )
+        .await;
+        write_table(
+            &path("b.lance"),
+            vec![row(vec![("flag", time), ("x", x())], "b")],
+            false,
+        )
+        .await;
+        let location = format!("{}/*.lance", dir.path().to_str().unwrap());
+        let options = "OPTIONS ('type_widening_on_conflict' 'take_first')";
+        let ctx = shard_table(&location, options).await;
+        let schema = ctx.table("t").await.unwrap().schema().as_arrow().clone();
+        assert_eq!(field_type(&schema, "flag"), DataType::Boolean);
+        assert_eq!(number(&ctx, "SELECT count(flag) FROM t").await, 2.0);
+        assert_eq!(
+            number(&ctx, "SELECT count(x) FROM t WHERE flag IS NULL").await,
+            2.0
+        );
+    }
+
+    #[tokio::test]
+    async fn on_conflict_must_be_fail_or_take_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let location = write_shards(dir.path()).await;
+        let sql = format!(
+            "CREATE EXTERNAL TABLE t STORED AS lance_nd LOCATION '{location}' OPTIONS ('type_widening_on_conflict' 'numpy')"
+        );
+        let error = create(&sql).await;
+        assert!(error.contains("must be fail or take_first"), "{error}");
     }
 
     #[tokio::test]

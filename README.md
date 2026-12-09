@@ -39,7 +39,7 @@ An absolute path is also a path in the datasets store. Do not use the full path 
 
 Lance reads the datasets store itself, not through Beacon. For an S3 datasets store, Lance gets the credentials from `OPTIONS` or from the environment, not from Beacon.
 
-Each `OPTIONS` key, except `partitions`, `widen_types`, `metadata_cache_mb`, `read_ahead` and `batch_rows`, goes to Lance as a storage option.
+Each `OPTIONS` key, except `partitions`, `widen_types`, `type_widening_on_conflict`, `metadata_cache_mb`, `read_ahead` and `batch_rows`, goes to Lance as a storage option.
 If a key is not in `OPTIONS`, Lance reads it from the environment variables of the Beacon server: `AWS_*`, `AZURE_*` and `GOOGLE_*`.
 Use environment variables for secrets. Then the keys are not in the SQL text.
 
@@ -118,7 +118,7 @@ Shards let each writer write its own table, for example one table for each data 
 | No entry matches | `CREATE` fails. |
 | An entry matches but is not a lance-nd table | `CREATE` fails and names that entry. |
 | A column in some shards only | The column is in the table. It is null for the rows of the other shards. |
-| Same column name with different types in two shards | `CREATE` fails and names the column, both shards and both types. With `widen_types`, the column gets one wider type when a wider type exists. See below. |
+| Same column name with different types in two shards | `CREATE` fails and names the column, both shards and both types. With `widen_types`, the column gets one wider type when a wider type exists. With `type_widening_on_conflict`, the column also keeps its first type when no wider type exists. See below. |
 | A variable named `__shard` in a shard | `CREATE` fails. `__shard` is reserved in a sharded table. |
 | A filter uses a column that a shard does not have | That filter does not go to Lance for that shard. Beacon applies it on the flat rows. |
 | A shard is gone after `CREATE` | A query that reads the shard fails and names it. |
@@ -145,6 +145,33 @@ OPTIONS ('widen_types' 'true');
 
 The plugin casts each value to the table type when it reads it. Filters still go to Lance for each shard.
 A nanosecond timestamp holds the years 1677 to 2262 only. A value in seconds outside that range gives an error when the plugin reads it.
+
+#### Keep the first type
+
+Set `type_widening_on_conflict` to `take_first` to read each column with different types. The plugin then applies these rules to a column:
+
+1. If a wider type exists, the column gets the wider type, as with `widen_types`.
+2. If no wider type exists, the column keeps the type that it has at that time. This is the type of the first shard, or the wider type of the shards before.
+
+The shards are in the order of their names.
+
+```sql
+CREATE EXTERNAL TABLE argo STORED AS lance_nd LOCATION 'argo/*.lance'
+OPTIONS ('type_widening_on_conflict' 'take_first');
+```
+
+The plugin reads a shard with a different type as follows:
+
+| Type in the shard | Result for the rows of that shard |
+| --- | --- |
+| A type whose values the table type holds with no loss, for example `Float32` in a `Float64` column | The values, as the table type. |
+| A type that Arrow can cast to the table type, for example text in a `Float64` column | The result of the safe Arrow cast. A value with no cast result is null, for example the text `warm`. |
+| A type that Arrow cannot cast to the table type, for example a timestamp in a `Boolean` column | Null. The plugin does not read the column from that shard. |
+
+- A filter on a column that keeps its first type does not go to Lance for a shard with a different type. Beacon applies the filter on the flat rows.
+- A variable that reads as null does not add its dimensions to the grid of a row.
+- `keep_first` is a second name for `take_first`. Beacon uses this name for its own table types.
+- The plugin does not have the option `type_widening`.
 
 ### Columns
 
@@ -245,6 +272,7 @@ Beacon applies all filters again on the flat rows, so the result is always corre
 | --- | --- | --- |
 | `partitions` | The `target_partitions` of the session | The number of scan partitions, from 1 to 512. The plugin divides the Lance fragments between the partitions. |
 | `widen_types` | `false` | `true` or `false`. With `true`, a column with different types in two shards gets one wider type. See [Different types in shards](#different-types-in-shards). |
+| `type_widening_on_conflict` | `fail` | `fail` or `take_first`. With `take_first`, a column with different types in two shards gets a wider type, or keeps its first type when no wider type exists. See [Keep the first type](#keep-the-first-type). |
 | `metadata_cache_mb` | `64` | The Lance metadata cache of one scan, in MiB, from 0 to 1048576. All shards and partitions of the scan share it. The plugin frees it when the query ends. A larger cache uses more memory. |
 | `read_ahead` | `1` | The Lance batches that each partition decodes ahead of the query, from 1 to 16. A higher value can make a scan faster on slow storage, for example S3, or with few partitions. Each step uses more memory. |
 | `batch_rows` | `1` | The most rows in one Lance batch, from 1 to 1024. Lance decodes and copies each batch whole, so a table of large rows needs few. Use a higher value for a table of many small rows, for example rows of a few KiB. |

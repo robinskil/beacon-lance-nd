@@ -48,7 +48,7 @@ fn lance_path(column: &Column) -> Option<Expr> {
             get_field(root(variable), ATTRS_FIELD),
             key.as_str(),
         )),
-        Column::Shard => None,
+        Column::Shard | Column::Absent => None,
     }
 }
 
