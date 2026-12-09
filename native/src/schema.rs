@@ -3,6 +3,8 @@
 //! The columns follow the Beacon names: `var` for a variable, `var.key` for an attribute of a
 //! variable and `.key` for a global attribute.
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use beacon_plugin_sdk::datafusion::arrow::datatypes::{
@@ -202,12 +204,21 @@ pub fn merge_schemas(
         Column::VariableAttribute { .. } => 1,
         Column::Attribute(_) | Column::Shard => 2,
     };
+    // The group and the position of each column name. A table can have 100,000 columns.
+    let mut places: HashMap<String, (usize, usize)> = HashMap::new();
     for (shard, schema, columns) in shards {
         for (field, column) in schema.fields().iter().zip(columns) {
-            let seen = groups
-                .iter_mut()
-                .flatten()
-                .find(|(c, _, _)| c.name() == column.name());
+            let seen = match places.entry(column.name()) {
+                Entry::Occupied(place) => {
+                    let (group, index) = *place.get();
+                    Some(&mut groups[group][index])
+                }
+                Entry::Vacant(place) => {
+                    let group = group(column);
+                    place.insert((group, groups[group].len()));
+                    None
+                }
+            };
             match seen {
                 None => groups[group(column)].push((
                     column.clone(),
@@ -357,6 +368,20 @@ mod tests {
         assert_eq!(columns[2], var("pressure"));
         assert_eq!(schema.field(2).data_type(), &DataType::Float32);
         assert!(schema.fields().iter().all(|f| f.is_nullable()));
+    }
+
+    #[test]
+    fn merge_of_a_wide_schema_is_fast() {
+        let columns = |name: &str| {
+            let columns = (0..20_000)
+                .map(|i| (var_attr(&format!("v{i}"), "units"), DataType::Utf8))
+                .collect();
+            shard(name, columns)
+        };
+        let start = std::time::Instant::now();
+        let (schema, _) = merge_schemas(&[columns("a"), columns("b")], false).unwrap();
+        assert_eq!(schema.fields().len(), 20_000);
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
     }
 
     #[test]
