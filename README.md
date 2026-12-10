@@ -9,11 +9,11 @@ Beacon reads each lance-nd row as flat rows: one flat row for each cell of the r
 An admin installs the plugin from a GitHub release:
 
 ```sql
-INSTALL lance_nd FROM 'github:robinskil/beacon-lance-nd@v0.3.0'
+INSTALL lance_nd FROM 'github:robinskil/beacon-lance-nd@v0.3.1'
 ```
 
-`BEACON_PLUGINS=lance_nd=github:robinskil/beacon-lance-nd@v0.3.0` installs the plugin at server start.
-Version 0.3.0 needs Beacon 2.1.0 or later. Versions 0.2.0 and 0.2.1 need Beacon 2.1.0-rc4 or later. Version 0.1.0 needs Beacon 2.1.0-rc2.
+`BEACON_PLUGINS=lance_nd=github:robinskil/beacon-lance-nd@v0.3.1` installs the plugin at server start.
+Versions 0.3.0 and 0.3.1 need Beacon 2.1.0 or later. Versions 0.2.0 and 0.2.1 need Beacon 2.1.0-rc4 or later. Version 0.1.0 needs Beacon 2.1.0-rc2.
 `SELECT * FROM beacon.system.plugins` shows the installed plugins. `UNINSTALL lance_nd` removes the plugin.
 
 ## Read a lance-nd table
