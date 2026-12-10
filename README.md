@@ -39,7 +39,7 @@ An absolute path is also a path in the datasets store. Do not use the full path 
 
 Lance reads the datasets store itself, not through Beacon. For an S3 datasets store, Lance gets the credentials from `OPTIONS` or from the environment, not from Beacon.
 
-Each `OPTIONS` key, except `partitions`, `widen_types`, `type_widening_on_conflict`, `metadata_cache_mb`, `read_ahead` and `batch_rows`, goes to Lance as a storage option.
+Each `OPTIONS` key, except `partitions`, `widen_types`, `type_widening_on_conflict`, `metadata_cache_mb`, `read_ahead`, `batch_rows` and `skip_unbroadcastable`, goes to Lance as a storage option.
 If a key is not in `OPTIONS`, Lance reads it from the environment variables of the Beacon server: `AWS_*`, `AZURE_*` and `GOOGLE_*`.
 Use environment variables for secrets. Then the keys are not in the SQL text.
 
@@ -191,7 +191,8 @@ Rules:
 - The variables of the query set the grid of each lance-nd row. The grid is the dimensions of one selected variable. The dimensions of each other selected variable must be in that grid. For example, `SELECT time, lat, sst` with `sst(time, lat)` gives one flat row for each value of `sst`, and `time` and `lat` repeat.
 - If no selected variable holds the dimensions of all other selected variables, the query fails. For example, `PRES(N_PROF, N_LEVELS)` and `PARAMETER(N_PROF, N_CALIB, N_PARAM)` have no common grid. The error names the dimension sets of the selected variables. So `SELECT *` fails on a table with variables of different grids.
 - An attribute column, for example `"sst.units"`, does not add the dimensions of its variable to the grid.
-- A query without variables gives one flat row for each lance-nd row. So `SELECT count(*) FROM obs` counts the lance-nd rows.
+- A query that selects only attributes gives one flat row for each lance-nd row. So `SELECT count(".id") FROM obs` counts the lance-nd rows that have the attribute `id`.
+- A query must read one column of the table or more. `SELECT count(*) FROM obs` with no filter reads no column and is an error. Use `count(<column>)`.
 - A selected variable that a row does not have is null on all flat rows of that row. Its attributes are null too.
 - The plugin does not read `__stats__`.
 
@@ -263,6 +264,13 @@ SELECT * FROM obs WHERE ".id" = 'a' OR sst > 290;
 The stats are the minimum and maximum value of each variable in each lance-nd row.
 lance-nd writes stats when you set `WriteOptions { stats: true, .. }` on a new table.
 These variable filters use the stats: `=`, `<`, `<=`, `>`, `>=`, `BETWEEN` and `IN`, with number, string and time values.
+`IS NOT NULL` on a variable uses the stats to skip each lance-nd row without that variable.
+
+The plugin also keeps the lowest minimum and the highest maximum of each Lance fragment in memory.
+The first query with a filter on a variable reads the stats of that variable in each fragment.
+Each later query skips a fragment whose range does not match the filter, and Lance does not open the files of that fragment.
+This helps most when each fragment holds a narrow range, for example rows written in time order.
+`DROP TABLE` frees this memory.
 
 Beacon applies all filters again on the flat rows, so the result is always correct.
 
@@ -273,9 +281,10 @@ Beacon applies all filters again on the flat rows, so the result is always corre
 | `partitions` | The `target_partitions` of the session | The number of scan partitions, from 1 to 512. The plugin divides the Lance fragments between the partitions. |
 | `widen_types` | `false` | `true` or `false`. With `true`, a column with different types in two shards gets one wider type. See [Different types in shards](#different-types-in-shards). |
 | `type_widening_on_conflict` | `fail` | `fail` or `take_first`. With `take_first`, a column with different types in two shards gets a wider type, or keeps its first type when no wider type exists. See [Keep the first type](#keep-the-first-type). |
-| `metadata_cache_mb` | `64` | The Lance metadata cache of one scan, in MiB, from 0 to 1048576. All shards and partitions of the scan share it. The plugin frees it when the query ends. A larger cache uses more memory. |
+| `metadata_cache_mb` | `64` | The Lance metadata cache of the table, in MiB, from 0 to 1048576. All shards and all queries share it, so a second query starts faster. `DROP TABLE` frees it. A larger cache uses more memory. |
 | `read_ahead` | `1` | The Lance batches that each partition decodes ahead of the query, from 1 to 16. A higher value can make a scan faster on slow storage, for example S3, or with few partitions. Each step uses more memory. |
-| `batch_rows` | `1` | The most rows in one Lance batch, from 1 to 1024. Lance decodes and copies each batch whole, so a table of large rows needs few. Use a higher value for a table of many small rows, for example rows of a few KiB. |
+| `batch_rows` | `64` | The most rows in one Lance batch, from 1 to 1024. A batch also holds at most approximately 8 MiB, so a larger row is a batch of its own. Lance reads the rows of one batch together, which makes a scan of many small rows faster, most of all on S3. |
+| `skip_unbroadcastable` | `false` | `true` or `false`. With `true`, a scan skips each lance-nd row whose selected variables have no common grid, with no message. With `false`, such a row is an error. The Beacon `atlas` format has the same option. |
 
 Memory of a scan: Lance decodes the selected columns of `read_ahead` batches in each partition at the same time. So the memory grows with the number of partitions, the number of selected columns, `read_ahead`, `batch_rows` and the size of one row. To use less memory, select fewer columns, set fewer `partitions`, or write the table with smaller chunks.
 
@@ -286,6 +295,7 @@ CREATE EXTERNAL TABLE obs STORED AS lance_nd LOCATION 'obs.lance' OPTIONS ('part
 ### Table versions
 
 Each query reads the latest version of the table.
+The table keeps each shard open. A query asks the storage for the latest version number of each shard, and reads a shard again only after a change.
 `CREATE` reads the columns and the list of shards one time. To see new variables, attribute keys or shards, use `DROP TABLE` and `CREATE` again.
 
 ## Limits

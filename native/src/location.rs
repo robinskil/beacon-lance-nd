@@ -105,50 +105,38 @@ mod tests {
     }
 
     #[test]
-    fn datasets_paths_go_to_the_datasets_location() {
-        let base = Some("file:///beacon/data/datasets/");
-        for location in [
-            "obs/part_*.lance",
-            "/obs/part_*.lance",
-            "datasets://obs/part_*.lance",
-        ] {
-            assert_eq!(
-                uri(base, location).unwrap(),
-                "file:///beacon/data/datasets/obs/part_*.lance",
-                "{location}"
-            );
+    fn locations_follow_the_rule_of_beacon() {
+        let local = Some("file:///beacon/data/datasets/");
+        let part = "file:///beacon/data/datasets/obs/part_*.lance";
+        let cases = [
+            // A path, and the `datasets` scheme, go to the datasets location.
+            (local, "obs/part_*.lance", part),
+            (local, "/obs/part_*.lance", part),
+            (local, "datasets://obs/part_*.lance", part),
+            (
+                Some("s3://bucket/"),
+                "obs/a.lance",
+                "s3://bucket/obs/a.lance",
+            ),
+            // `file://` names the local datasets directory.
+            (
+                local,
+                "file:///obs/a.lance",
+                "file:///beacon/data/datasets/obs/a.lance",
+            ),
+            // Another store keeps its URI.
+            (local, "s3://other/obs/a.lance", "s3://other/obs/a.lance"),
+            // Without a datasets store, the location stays.
+            (None, "/data/obs.lance", "/data/obs.lance"),
+        ];
+        for (base, location, expected) in cases {
+            assert_eq!(uri(base, location).unwrap(), expected, "{location}");
         }
-        assert_eq!(
-            uri(Some("s3://bucket/"), "obs/a.lance").unwrap(),
-            "s3://bucket/obs/a.lance"
-        );
-    }
-
-    #[test]
-    fn file_scheme_names_the_local_datasets_directory() {
-        assert_eq!(
-            uri(Some("file:///beacon/data/datasets/"), "file:///obs/a.lance").unwrap(),
-            "file:///beacon/data/datasets/obs/a.lance"
-        );
         let error = uri(Some("s3://bucket/"), "file:///obs/a.lance").unwrap_err();
         assert!(
             error.to_string().contains("local datasets store"),
             "{error}"
         );
-    }
-
-    #[test]
-    fn other_stores_keep_their_uri() {
-        let base = Some("file:///beacon/data/datasets/");
-        assert_eq!(
-            uri(base, "s3://other/obs/a.lance").unwrap(),
-            "s3://other/obs/a.lance"
-        );
-    }
-
-    #[test]
-    fn without_a_datasets_store_the_location_stays() {
-        assert_eq!(uri(None, "/data/obs.lance").unwrap(), "/data/obs.lance");
     }
 
     #[test]

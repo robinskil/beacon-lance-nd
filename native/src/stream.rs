@@ -1,10 +1,12 @@
 //! One scan partition: groups of Lance fragments of one or more shards, read as flat record batches.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
 use beacon_plugin_sdk::datafusion::arrow::array::RecordBatch;
 use beacon_plugin_sdk::datafusion::arrow::datatypes::SchemaRef;
+use beacon_plugin_sdk::datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use beacon_plugin_sdk::datafusion::common::{DataFusionError, Result};
 use beacon_plugin_sdk::datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use beacon_plugin_sdk::datafusion::logical_expr::Expr;
@@ -13,9 +15,13 @@ use beacon_plugin_sdk::datafusion::physical_plan::streaming::PartitionStream;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt, stream};
 use lance::Dataset;
+use lance::datatypes::Field as LanceField;
 use lance::table::format::Fragment;
+use nd_arrow_array::NdRecordBatch;
+use nd_arrow_array::extension::{ATTRS_FIELD, GLOBAL_ATTRIBUTES_FIELD};
 
-use crate::flatten::FlatBatches;
+use crate::external;
+use crate::flatten::{FlatBatches, is_no_grid};
 use crate::schema::Column;
 
 /// The fragments of one shard that a partition reads.
@@ -27,6 +33,8 @@ pub struct ShardPart {
     pub fragments: Vec<Fragment>,
     /// A filter on the Lance columns of this shard. lance-nd prunes its value parts with the stats.
     pub filter: Option<Expr>,
+    /// A filter on the stats columns that keeps only the rows with each needed variable.
+    pub present: Option<Expr>,
     /// The variables of this shard that the scan reads.
     pub read: Vec<String>,
     /// The source of each field of the projected schema in this shard.
@@ -48,14 +56,20 @@ pub struct ScanOptions {
     pub read_ahead: usize,
     /// The most rows in one Lance batch. Lance decodes and copies each batch whole.
     pub batch_rows: usize,
+    /// `true` to skip a row whose selected variables have no common grid.
+    pub skip_unbroadcastable: bool,
 }
 
+/// The most bytes in one Lance batch. A larger row is a batch of its own.
+const BATCH_BYTES: u64 = 8 << 20;
+
 impl Default for ScanOptions {
-    // The partitions give the parallel work, so each scan reads one large row at a time.
+    // Small rows read together, and `BATCH_BYTES` keeps a large row in a batch of its own.
     fn default() -> Self {
         Self {
             read_ahead: 1,
-            batch_rows: 1,
+            batch_rows: 64,
+            skip_unbroadcastable: false,
         }
     }
 }
@@ -72,53 +86,256 @@ impl fmt::Debug for LanceNdPartition {
     }
 }
 
-fn external(error: lance_nd::Error) -> DataFusionError {
-    DataFusionError::External(Box::new(error))
+/// The column and the field names of a column or a `get_field` path.
+fn field_path(expr: &Expr) -> Option<(&str, Vec<&str>)> {
+    match expr {
+        Expr::Column(column) => Some((column.name.as_str(), Vec::new())),
+        Expr::ScalarFunction(function) if function.name() == "get_field" => {
+            let (base, names) = function.args.split_first()?;
+            let (column, mut path) = field_path(base)?;
+            for name in names {
+                let Expr::Literal(value, _) = name else {
+                    return None;
+                };
+                path.push(value.try_as_str()??);
+            }
+            Some((column, path))
+        }
+        _ => None,
+    }
 }
 
-/// The flat record batches of one shard part.
-fn read_part(
-    part: &ShardPart,
+/// The attribute keys of one struct that a scan reads.
+#[derive(Default)]
+struct KeySet {
+    /// `true` when the scan reads the struct whole.
+    all: bool,
+    keys: HashSet<String>,
+}
+
+impl KeySet {
+    /// Adds `key`. Without a key, the scan reads the struct whole.
+    fn add(&mut self, key: Option<&str>) {
+        match key {
+            Some(key) => {
+                self.keys.insert(key.to_string());
+            }
+            None => self.all = true,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        !self.all && self.keys.is_empty()
+    }
+
+    fn holds(&self, key: &str) -> bool {
+        self.all || self.keys.contains(key)
+    }
+}
+
+/// The attribute keys that a scan reads.
+#[derive(Default)]
+struct Keys {
+    global: KeySet,
+    /// The keys of each variable.
+    variable: HashMap<String, KeySet>,
+}
+
+impl Keys {
+    /// The keys that `columns` and `filters` read.
+    fn of(columns: &[Column], filters: [Option<&Expr>; 2]) -> Self {
+        let mut keys = Self::default();
+        for column in columns {
+            match column {
+                Column::Attribute(key) => keys.global.add(Some(key)),
+                Column::VariableAttribute { variable, key } => {
+                    keys.of_variable(variable).add(Some(key))
+                }
+                Column::Variable(_) | Column::Shard | Column::Absent => {}
+            }
+        }
+        for filter in filters.into_iter().flatten() {
+            filter
+                .apply(|expr| Ok(keys.add_path(expr)))
+                .expect("the visit does not fail");
+        }
+        keys
+    }
+
+    fn of_variable(&mut self, variable: &str) -> &mut KeySet {
+        self.variable.entry(variable.to_string()).or_default()
+    }
+
+    /// Adds the key that `expr` reads, when `expr` is a field path.
+    fn add_path(&mut self, expr: &Expr) -> TreeNodeRecursion {
+        let Some((column, path)) = field_path(expr) else {
+            return TreeNodeRecursion::Continue;
+        };
+        if column == GLOBAL_ATTRIBUTES_FIELD {
+            self.global.add(path.first().copied());
+        } else if path.first() == Some(&ATTRS_FIELD) {
+            self.of_variable(column).add(path.get(1).copied());
+        }
+        // The path holds its column, so the visit does not go into it.
+        TreeNodeRecursion::Jump
+    }
+}
+
+/// `field` with only the children that `keys` holds.
+fn with_keys(field: &LanceField, keys: &KeySet) -> LanceField {
+    let mut kept = Vec::new();
+    for child in &field.children {
+        if keys.holds(&child.name) {
+            kept.push(child.clone());
+        }
+    }
+    // Lance cannot read a struct with no child, so the first child stays.
+    if kept.is_empty() {
+        kept.extend(field.children.first().cloned());
+    }
+    let mut field = field.clone();
+    field.children = kept;
+    field
+}
+
+/// The field of the variable `field` with only the attribute keys that `keys` holds.
+fn variable_field(field: &LanceField, keys: &KeySet) -> LanceField {
+    let mut field = field.clone();
+    for child in field.children.iter_mut() {
+        if child.name == ATTRS_FIELD {
+            *child = with_keys(child, keys);
+        }
+    }
+    field
+}
+
+/// The stored columns that the filters read, and the stats column of each of them.
+fn filter_columns(filters: [Option<&Expr>; 2]) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for filter in filters.into_iter().flatten() {
+        for column in filter.column_refs() {
+            // lance-nd prunes a filter on a variable with the stats column of the variable.
+            names.insert(lance_nd::stats_column(&column.name));
+            names.insert(column.name.clone());
+        }
+    }
+    names
+}
+
+/// A view of `dataset` that has only the columns and the attribute keys that a scan uses.
+///
+/// Lance makes the plan of each scan from all columns of the table, and lance-nd reads all
+/// attributes of a row. A table can have 20,000 variables and hundreds of attribute keys, and
+/// a scan reads a small number of them.
+fn narrow(
+    dataset: &Dataset,
+    read: &[String],
+    columns: &[Column],
+    filters: [Option<&Expr>; 2],
+) -> Dataset {
+    let mut names = filter_columns(filters);
+    names.extend(read.iter().cloned());
+    let keys = Keys::of(columns, filters);
+    let no_keys = KeySet::default();
+    let mut fields = Vec::new();
+    for field in &dataset.manifest.schema.fields {
+        if field.name == GLOBAL_ATTRIBUTES_FIELD {
+            // A scan that reads no global attribute does not read the column.
+            if !keys.global.is_empty() {
+                fields.push(with_keys(field, &keys.global));
+            }
+        } else if names.contains(&field.name) {
+            let used = keys.variable.get(&field.name).unwrap_or(&no_keys);
+            fields.push(variable_field(field, used));
+        }
+    }
+    view(dataset, fields)
+}
+
+/// A view of `dataset` whose schema has only `fields`, a part of the stored fields.
+pub fn view(dataset: &Dataset, fields: Vec<LanceField>) -> Dataset {
+    // The data files keep all columns. Lance reads a column by its field id.
+    let mut manifest = dataset.manifest.as_ref().clone();
+    manifest.schema = lance::datatypes::Schema {
+        fields,
+        metadata: dataset.manifest.schema.metadata.clone(),
+    };
+    let mut view = dataset.clone();
+    view.manifest = Arc::new(manifest);
+    view
+}
+
+/// Reads one shard part as flat record batches.
+struct PartReader {
+    part: ShardPart,
+    /// The projected schema.
     schema: SchemaRef,
     batch_size: usize,
     scan: ScanOptions,
-) -> BoxStream<'static, Result<RecordBatch>> {
-    let dataset = Arc::clone(&part.dataset);
-    let fragments = part.fragments.clone();
-    let filter = part.filter.clone();
-    let read = part.read.clone();
-    let name = Arc::clone(&part.name);
-    let columns = Arc::clone(&part.columns);
-    let rows = stream::once(async move {
+}
+
+impl PartReader {
+    /// The lance-nd rows of the part.
+    async fn rows(&self) -> Result<BoxStream<'static, Result<NdRecordBatch>>> {
+        let part = &self.part;
+        let filters = [part.filter.as_ref(), part.present.as_ref()];
+        let dataset = narrow(&part.dataset, &part.read, &part.columns, filters);
+        let mut read = Vec::new();
+        for name in &part.read {
+            read.push(name.as_str());
+        }
         let mut scanner = lance_nd::scan(&dataset)
-            .project(&read.iter().map(String::as_str).collect::<Vec<_>>())
-            .fragments(fragments)
-            .batch_size(scan.batch_rows)
-            .decode_parallelism(scan.read_ahead)
-            .batch_readahead(scan.read_ahead);
-        if let Some(filter) = filter {
-            scanner = scanner.filter_expr(filter);
+            .project(&read)
+            .fragments(part.fragments.clone())
+            .batch_size(self.scan.batch_rows)
+            .batch_size_bytes(BATCH_BYTES)
+            .decode_parallelism(self.scan.read_ahead)
+            .batch_readahead(self.scan.read_ahead);
+        if let Some(filter) = &part.filter {
+            scanner = scanner.filter_expr(filter.clone());
+        }
+        if let Some(present) = &part.present {
+            scanner = scanner.lance_filter(present.clone());
         }
         let rows = scanner.try_into_stream().await.map_err(external)?;
-        Ok::<_, DataFusionError>(rows.map_err(external))
-    })
-    .try_flatten();
-    let shard = Arc::clone(&name);
-    rows.map(move |row| {
-        row.and_then(|row| {
-            FlatBatches::try_new(
-                row,
-                Arc::clone(&schema),
-                Arc::clone(&columns),
-                Arc::clone(&name),
-                batch_size,
-            )
-        })
-    })
-    .map_ok(stream::iter)
-    .try_flatten()
-    .map_err(move |e: DataFusionError| e.context(format!("lance-nd table {shard}")))
-    .boxed()
+        Ok(rows.map_err(external).boxed())
+    }
+
+    /// The flat batches of `row`, or `None` for a row that the scan skips.
+    fn flatten(&self, row: Result<NdRecordBatch>) -> Result<Option<FlatBatches>> {
+        let batches = FlatBatches::try_new(
+            row?,
+            Arc::clone(&self.schema),
+            Arc::clone(&self.part.columns),
+            Arc::clone(&self.part.name),
+            self.batch_size,
+        );
+        match batches {
+            Ok(batches) => Ok(Some(batches)),
+            // The row gives no output, and the scan reads on.
+            Err(error) if self.scan.skip_unbroadcastable && is_no_grid(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// `error` with the name of the shard.
+    fn named(&self, error: DataFusionError) -> DataFusionError {
+        error.context(format!("lance-nd table {}", self.part.name))
+    }
+}
+
+/// The flat record batches of one shard part.
+fn read_part(reader: PartReader) -> BoxStream<'static, Result<RecordBatch>> {
+    let reader = Arc::new(reader);
+    let opener = Arc::clone(&reader);
+    let flattener = Arc::clone(&reader);
+    stream::once(async move { opener.rows().await })
+        .try_flatten()
+        .map(move |row| flattener.flatten(row))
+        .map_ok(|batches| stream::iter(batches.into_iter().flatten()))
+        .try_flatten()
+        .map_err(move |error| reader.named(error))
+        .boxed()
 }
 
 impl PartitionStream for LanceNdPartition {
@@ -127,12 +344,16 @@ impl PartitionStream for LanceNdPartition {
     }
 
     fn execute(&self, ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
-        let batch_size = ctx.session_config().batch_size();
-        let parts: Vec<_> = self
-            .parts
-            .iter()
-            .map(|part| read_part(part, Arc::clone(&self.schema), batch_size, self.scan))
-            .collect();
+        let mut parts = Vec::new();
+        for part in &self.parts {
+            parts.push(read_part(PartReader {
+                part: part.clone(),
+                schema: Arc::clone(&self.schema),
+                batch_size: ctx.session_config().batch_size(),
+                scan: self.scan,
+            }));
+        }
+        // The parts read one after another.
         let batches = stream::iter(parts).flatten();
         Box::pin(RecordBatchStreamAdapter::new(
             Arc::clone(&self.schema),

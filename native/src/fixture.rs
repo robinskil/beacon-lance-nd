@@ -12,8 +12,15 @@ use nd_arrow_array::{Attributes, Dimensions, NdArrowArray, NdRecordBatch};
 
 use crate::table::tables;
 
-fn array(values: ArrayRef, dims: &[(&str, usize)]) -> NdArrowArray {
+/// The nd array of `values` on `dims`.
+pub fn array(values: ArrayRef, dims: &[(&str, usize)]) -> NdArrowArray {
     NdArrowArray::try_new(values, Dimensions::try_new(dims.iter().copied()).unwrap()).unwrap()
+}
+
+/// The Float64 nd array of `values` on the one dimension `dim`.
+pub fn floats(values: &[f64], dim: &str) -> NdArrowArray {
+    let dims = [(dim, values.len())];
+    array(Arc::new(Float64Array::from(values.to_vec())), &dims)
 }
 
 /// An nd record batch of `columns` with the global attribute `id`.
@@ -100,17 +107,22 @@ pub async fn write_table(uri: &str, rows: Vec<NdRecordBatch>, stats: bool) {
     }
 }
 
+/// Writes the shards `a.lance` and `b.lance` in `dir`. Returns the LOCATION `<dir>/*.lance`.
+pub async fn write_pair(
+    dir: &Path,
+    a: Vec<NdRecordBatch>,
+    b: Vec<NdRecordBatch>,
+    stats: bool,
+) -> String {
+    write_table(dir.join("a.lance").to_str().unwrap(), a, stats).await;
+    write_table(dir.join("b.lance").to_str().unwrap(), b, stats).await;
+    format!("{}/*.lance", dir.to_str().unwrap())
+}
+
 /// Writes the shards `a.lance` (rows 0 and 1) and `b.lance` (row 2) in `dir`. Returns the
 /// LOCATION `<dir>/*.lance`.
 pub async fn write_shards(dir: &Path) -> String {
-    write_table(
-        dir.join("a.lance").to_str().unwrap(),
-        vec![row0(), row1()],
-        false,
-    )
-    .await;
-    write_table(dir.join("b.lance").to_str().unwrap(), vec![row2()], false).await;
-    format!("{}/*.lance", dir.to_str().unwrap())
+    write_pair(dir, vec![row0(), row1()], vec![row2()], false).await
 }
 
 /// Writes the three fixture rows. Returns the URI.

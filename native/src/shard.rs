@@ -3,8 +3,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use beacon_plugin_sdk::datafusion::common::{DataFusionError, Result, plan_err};
+use beacon_plugin_sdk::datafusion::common::{Result, plan_err};
 use lance::io::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry, StorageOptionsAccessor};
+
+use crate::external;
 
 /// `true` when `location` has a wildcard: `*` or `?`.
 pub fn has_wildcard(location: &str) -> bool {
@@ -41,16 +43,34 @@ pub fn matches(pattern: &str, name: &str) -> bool {
     pattern[p..].iter().all(|c| *c == '*')
 }
 
+/// The names in the directory `parent`.
+async fn list(parent: &str, storage: &HashMap<String, String>) -> Result<Vec<String>> {
+    let options = StorageOptionsAccessor::with_static_options(storage.clone());
+    let params = ObjectStoreParams {
+        storage_options_accessor: Some(Arc::new(options)),
+        ..Default::default()
+    };
+    let registry = Arc::new(ObjectStoreRegistry::default());
+    let (store, path) = ObjectStore::from_uri_and_params(registry, parent, &params)
+        .await
+        .map_err(external)?;
+    store.read_dir(path).await.map_err(external)
+}
+
 /// The shards of `location` as `(name, uri)` pairs, sorted by name. The name is the last path
 /// segment. A location without a wildcard is one shard, and this function does not list it.
 pub async fn expand(
     location: &str,
     storage: &HashMap<String, String>,
 ) -> Result<Vec<(String, String)>> {
-    let split = location.rfind(['/', '\\']);
-    let (parent, pattern) = match split {
-        Some(at) => (&location[..at], &location[at + 1..]),
-        None => ("", location),
+    // The parent, the separator of the LOCATION, and the last path segment.
+    let (parent, separator, pattern) = match location.rfind(['/', '\\']) {
+        Some(at) => (
+            &location[..at],
+            Some(&location[at..at + 1]),
+            &location[at + 1..],
+        ),
+        None => ("", None, location),
     };
     if has_wildcard(parent) {
         return plan_err!(
@@ -60,38 +80,24 @@ pub async fn expand(
     if !has_wildcard(pattern) {
         return Ok(vec![(pattern.to_string(), location.to_string())]);
     }
-    let separator = split.map(|at| &location[at..at + 1]);
     let parent = parent.trim_end_matches(['/', '\\']);
-    let params = ObjectStoreParams {
-        storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
-            storage.clone(),
-        ))),
-        ..Default::default()
-    };
-    let external = |e: lance::Error| DataFusionError::External(Box::new(e));
-    let registry = Arc::new(ObjectStoreRegistry::default());
-    let (store, path) = ObjectStore::from_uri_and_params(registry, parent, &params)
-        .await
-        .map_err(external)?;
-    let mut names: Vec<String> = store
-        .read_dir(path)
-        .await
-        .map_err(external)?
-        .into_iter()
-        .filter(|name| matches(pattern, name))
-        .collect();
+    let mut names = Vec::new();
+    for name in list(parent, storage).await? {
+        if matches(pattern, &name) {
+            names.push(name);
+        }
+    }
     names.sort();
     names.dedup();
     if names.is_empty() {
         return plan_err!("lance_nd: no lance-nd table matches `{location}`");
     }
-    Ok(names
-        .into_iter()
-        .map(|name| {
-            let uri = shard_uri(separator, parent, &name);
-            (name, uri)
-        })
-        .collect())
+    let mut shards = Vec::new();
+    for name in names {
+        let uri = shard_uri(separator, parent, &name);
+        shards.push((name, uri));
+    }
+    Ok(shards)
 }
 
 /// The URI of the shard `name` in `parent`. `separator` is the separator of the LOCATION, or
@@ -142,31 +148,31 @@ mod tests {
     #[tokio::test]
     async fn expand_lists_matching_entries() {
         let dir = shard_dir();
-        let location = format!("{}/*.lance", text(dir.path()));
-        let found = expand(&location, &HashMap::new()).await.unwrap();
-        assert_eq!(names(&found), ["a.lance", "b.lance"]);
-        assert!(found[0].1.ends_with("a.lance"), "{:?}", found[0]);
-        assert!(Path::new(&found[0].1).is_dir(), "{:?}", found[0]);
+        let plain = format!("{}/*.lance", text(dir.path()));
+        // A Windows path, and a doubled separator.
+        let joined = text(&dir.path().join("*.lance"));
+        let doubled = format!("{}//*.lance", text(dir.path()));
+        for location in [plain, joined, doubled] {
+            let found = expand(&location, &HashMap::new()).await.unwrap();
+            assert_eq!(names(&found), ["a.lance", "b.lance"], "{location}");
+            for (name, uri) in &found {
+                assert!(uri.ends_with(name) && Path::new(uri).is_dir(), "{uri}");
+            }
+        }
     }
 
     #[tokio::test]
-    async fn no_match_is_an_error() {
+    async fn bad_location_is_an_error() {
         let dir = shard_dir();
-        let location = format!("{}/*.zarr", text(dir.path()));
-        let error = expand(&location, &HashMap::new())
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("no lance-nd table matches"), "{error}");
-    }
-
-    #[tokio::test]
-    async fn wildcard_before_the_last_segment_is_an_error() {
-        let error = expand("/x/*/t.lance", &HashMap::new())
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("last path segment"), "{error}");
+        let no_match = format!("{}/*.zarr", text(dir.path()));
+        let cases = [
+            (no_match.as_str(), "no lance-nd table matches"),
+            ("/x/*/t.lance", "last path segment"),
+        ];
+        for (location, expected) in cases {
+            let error = expand(location, &HashMap::new()).await.unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
     }
 
     #[tokio::test]
@@ -176,22 +182,6 @@ mod tests {
             found,
             [("t.lance".to_string(), "/no/such/t.lance".to_string())]
         );
-    }
-
-    #[tokio::test]
-    async fn windows_path_and_trailing_slash() {
-        let dir = shard_dir();
-        let joined = text(&dir.path().join("*.lance"));
-        let doubled = format!("{}//*.lance", text(dir.path()));
-        for location in [joined, doubled] {
-            let found = expand(&location, &HashMap::new()).await.unwrap();
-            assert_eq!(names(&found), ["a.lance", "b.lance"], "{location}");
-            assert!(
-                Path::new(&found[1].1).is_dir(),
-                "{location}: {:?}",
-                found[1]
-            );
-        }
     }
 
     #[test]

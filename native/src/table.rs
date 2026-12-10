@@ -4,18 +4,16 @@
 //! The columns are the variables of the table, then the keys of its global attributes.
 //! A wildcard in the last path segment of `<uri>` reads each matching lance-nd table as a shard.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use beacon_plugin_sdk::datafusion::arrow::array::{Array, AsArray, RecordBatch, StringArray};
 use beacon_plugin_sdk::datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use beacon_plugin_sdk::datafusion::catalog::{Session, TableProvider, TableProviderFactory};
 use beacon_plugin_sdk::datafusion::common::tree_node::{Transformed, TreeNode};
-use beacon_plugin_sdk::datafusion::common::{
-    Column as DfColumn, DFSchema, DataFusionError, Result, plan_datafusion_err, plan_err,
-};
+use beacon_plugin_sdk::datafusion::common::{Column as DfColumn, DFSchema, Result, plan_err};
 use beacon_plugin_sdk::datafusion::datasource::TableType as DfTableType;
 use beacon_plugin_sdk::datafusion::logical_expr::execution_props::ExecutionProps;
 use beacon_plugin_sdk::datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
@@ -28,14 +26,16 @@ use beacon_plugin_sdk::datafusion::physical_plan::streaming::{
     PartitionStream, StreamingTableExec,
 };
 use beacon_plugin_sdk::table_type::{TableType, table_option};
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::future::try_join_all;
 use lance::Dataset;
 use lance::dataset::builder::DatasetBuilder;
 use lance::io::ObjectStoreRegistry;
 use lance::session::Session as LanceSession;
 use lance::table::format::Fragment;
 
+use crate::external;
 use crate::filter::to_lance;
+use crate::fragments::{Summaries, kept};
 use crate::location::lance_uri;
 use crate::schema::{
     Column, ON_CONFLICT, SHARD_COLUMN, WIDEN_TYPES, conflict_columns, merge_schemas, table_schema,
@@ -61,6 +61,153 @@ const READ_AHEAD: &str = "read_ahead";
 /// The option key for the most rows in one Lance batch.
 const BATCH_ROWS: &str = "batch_rows";
 
+/// The option key to skip a row whose selected variables have no common grid.
+const SKIP_UNBROADCASTABLE: &str = "skip_unbroadcastable";
+
+/// The table options of one `CREATE EXTERNAL TABLE`.
+struct Options {
+    partitions: Option<usize>,
+    /// The Lance metadata cache of the table, in bytes.
+    metadata_cache: usize,
+    scan: ScanOptions,
+    widen_types: bool,
+    take_first: bool,
+}
+
+/// Reads and checks the table options of `cmd`.
+fn read_options(cmd: &CreateExternalTable) -> Result<Options> {
+    let defaults = ScanOptions::default();
+    let cache_mb =
+        number_option(cmd, METADATA_CACHE_MB, 0, 1 << 20)?.unwrap_or(DEFAULT_METADATA_CACHE_MB);
+    let scan = ScanOptions {
+        read_ahead: number_option(cmd, READ_AHEAD, 1, 16)?.unwrap_or(defaults.read_ahead),
+        batch_rows: number_option(cmd, BATCH_ROWS, 1, 1024)?.unwrap_or(defaults.batch_rows),
+        skip_unbroadcastable: bool_option(cmd, SKIP_UNBROADCASTABLE)?,
+    };
+    Ok(Options {
+        partitions: number_option(cmd, PARTITIONS, 1, 512)?,
+        metadata_cache: cache_mb << 20,
+        scan,
+        widen_types: bool_option(cmd, WIDEN_TYPES)?,
+        take_first: take_first_option(cmd)?,
+    })
+}
+
+/// `true` when the option `type_widening_on_conflict` is `take_first`. The default is `fail`.
+fn take_first_option(cmd: &CreateExternalTable) -> Result<bool> {
+    let Some(text) = table_option(cmd, ON_CONFLICT) else {
+        return Ok(false);
+    };
+    match text.to_ascii_lowercase().as_str() {
+        "fail" => Ok(false),
+        // `keep_first` is the name of this rule in Beacon.
+        "take_first" | "keep_first" => Ok(true),
+        _ => plan_err!("lance_nd: {ON_CONFLICT} must be fail or take_first, not `{text}`"),
+    }
+}
+
+/// The `true` or `false` value of the table option `key`. The default is `false`.
+fn bool_option(cmd: &CreateExternalTable, key: &str) -> Result<bool> {
+    let Some(text) = table_option(cmd, key) else {
+        return Ok(false);
+    };
+    match text.to_ascii_lowercase().as_str() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => plan_err!("lance_nd: {key} must be true or false, not `{text}`"),
+    }
+}
+
+/// The whole number of option `key`, from `min` to `max`. `None` when the option is absent.
+fn number_option(
+    cmd: &CreateExternalTable,
+    key: &str,
+    min: usize,
+    max: usize,
+) -> Result<Option<usize>> {
+    let Some(text) = table_option(cmd, key) else {
+        return Ok(None);
+    };
+    match text.parse::<usize>() {
+        Ok(value) if (min..=max).contains(&value) => Ok(Some(value)),
+        _ => plan_err!("lance_nd: {key} must be {min} to {max}, not `{text}`"),
+    }
+}
+
+/// One shard that a CREATE opened, with the columns of its schema.
+struct OpenShard {
+    dataset: Dataset,
+    schema: SchemaRef,
+    columns: Vec<Column>,
+}
+
+/// Opens the shard at `uri` and reads its columns.
+async fn open_shard(
+    uri: String,
+    storage: HashMap<String, String>,
+    session: Arc<LanceSession>,
+) -> Result<OpenShard> {
+    let dataset = open(&uri, &storage, session).await?;
+    let (schema, columns) = match table_schema(&dataset) {
+        Ok(found) => found,
+        Err(error) => return Err(error.context(format!("table `{uri}`"))),
+    };
+    Ok(OpenShard {
+        dataset,
+        schema,
+        columns,
+    })
+}
+
+/// Opens each shard of `found`, at most `OPEN_AT_ONCE` at the same time.
+async fn open_shards(
+    found: &[(String, String)],
+    storage: &HashMap<String, String>,
+    session: &Arc<LanceSession>,
+) -> Result<Vec<OpenShard>> {
+    let mut opened = Vec::new();
+    for group in found.chunks(OPEN_AT_ONCE) {
+        // A task for each shard, so the schema work of the shards runs on all threads.
+        let mut tasks = Vec::new();
+        for (_, uri) in group {
+            let work = open_shard(uri.clone(), storage.clone(), Arc::clone(session));
+            tasks.push(tokio::spawn(work));
+        }
+        for task in tasks {
+            match task.await {
+                Ok(shard) => opened.push(shard?),
+                Err(error) => return Err(external(error)),
+            }
+        }
+    }
+    Ok(opened)
+}
+
+/// Fails when a shard has a column with the name of the `__shard` column.
+fn check_shard_column_is_free(schemas: &[(String, SchemaRef, Vec<Column>)]) -> Result<()> {
+    for (name, _, columns) in schemas {
+        for column in columns {
+            if column.name() == SHARD_COLUMN {
+                return plan_err!(
+                    "lance_nd: `{SHARD_COLUMN}` is reserved in a sharded table, and shard {name} has a column with this name"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The option keys of the plugin. Each other key goes to Lance as a storage option.
+const PLUGIN_OPTIONS: [&str; 7] = [
+    PARTITIONS,
+    WIDEN_TYPES,
+    ON_CONFLICT,
+    METADATA_CACHE_MB,
+    READ_AHEAD,
+    BATCH_ROWS,
+    SKIP_UNBROADCASTABLE,
+];
+
 /// Makes the table of each `CREATE EXTERNAL TABLE ... STORED AS lance_nd`.
 #[derive(Debug)]
 struct LanceNdFactory;
@@ -75,105 +222,57 @@ impl TableProviderFactory for LanceNdFactory {
         if !cmd.schema.fields().is_empty() {
             return plan_err!("lance_nd infers its columns from the table; remove the column list");
         }
-        let partitions = number_option(cmd, PARTITIONS, 1, 512)?;
-        let metadata_cache = number_option(cmd, METADATA_CACHE_MB, 0, 1 << 20)?
-            .unwrap_or(DEFAULT_METADATA_CACHE_MB)
-            << 20;
-        let defaults = ScanOptions::default();
-        let scan = ScanOptions {
-            read_ahead: number_option(cmd, READ_AHEAD, 1, 16)?.unwrap_or(defaults.read_ahead),
-            batch_rows: number_option(cmd, BATCH_ROWS, 1, 1024)?.unwrap_or(defaults.batch_rows),
-        };
-        let widen_types = match table_option(cmd, WIDEN_TYPES).map(|t| t.to_ascii_lowercase()) {
-            None => false,
-            Some(text) if text == "true" => true,
-            Some(text) if text == "false" => false,
-            Some(text) => {
-                return plan_err!("lance_nd: {WIDEN_TYPES} must be true or false, not `{text}`");
-            }
-        };
-        let take_first = match table_option(cmd, ON_CONFLICT).map(|t| t.to_ascii_lowercase()) {
-            None => false,
-            Some(text) if text == "fail" => false,
-            // `keep_first` is the name of this rule in Beacon.
-            Some(text) if text == "take_first" || text == "keep_first" => true,
-            Some(text) => {
-                return plan_err!(
-                    "lance_nd: {ON_CONFLICT} must be fail or take_first, not `{text}`"
-                );
-            }
-        };
+        let options = read_options(cmd)?;
         let location = cmd.locations[0].clone();
         let storage = storage_options(&cmd.options);
-        let sharded = has_wildcard(&location);
         let found = expand(&lance_uri(state, &location)?, &storage).await?;
-        let session = lance_session(metadata_cache);
-        let schemas: Vec<(String, SchemaRef, Vec<Column>)> = stream::iter(found.clone())
-            .map(|(name, uri)| {
-                let storage = storage.clone();
-                let session = Arc::clone(&session);
-                async move {
-                    let dataset = open(&uri, &storage, session).await?;
-                    let (schema, columns) =
-                        table_schema(&dataset).map_err(|e| e.context(format!("table `{uri}`")))?;
-                    Ok::<_, DataFusionError>((name, schema, columns))
-                }
-            })
-            .buffered(OPEN_AT_ONCE)
-            .try_collect()
-            .await?;
-        let (schema, mut columns) = merge_schemas(&schemas, widen_types, take_first)?;
+        // The table keeps this session, so each query uses the metadata that is in its cache.
+        let session = lance_session(options.metadata_cache);
+        let opened = open_shards(&found, &storage, &session).await?;
+
+        let mut datasets = Vec::new();
+        let mut schemas = Vec::new();
+        for ((name, _), shard) in found.iter().zip(opened) {
+            datasets.push(shard.dataset);
+            schemas.push((name.clone(), shard.schema, shard.columns));
+        }
+        let (schema, mut columns) =
+            merge_schemas(&schemas, options.widen_types, options.take_first)?;
         let conflicts = conflict_columns(&schemas, &schema);
-        let mut fields: Vec<Field> = schema.fields().iter().map(|f| f.as_ref().clone()).collect();
+
+        let mut fields: Vec<Field> = Vec::new();
+        for field in schema.fields() {
+            fields.push(field.as_ref().clone());
+        }
+        let sharded = has_wildcard(&location);
         if sharded {
-            let reserved = schemas
-                .iter()
-                .find(|(_, _, columns)| columns.iter().any(|c| c.name() == SHARD_COLUMN));
-            if let Some((name, _, _)) = reserved {
-                return plan_err!(
-                    "lance_nd: `{SHARD_COLUMN}` is reserved in a sharded table, and shard {name} has a column with this name"
-                );
-            }
+            check_shard_column_is_free(&schemas)?;
             fields.push(Field::new(SHARD_COLUMN, DataType::Utf8, false));
             columns.push(Column::Shard);
         }
-        let shards = found
-            .into_iter()
-            .zip(schemas)
-            .zip(conflicts)
-            .map(|(((name, uri), (_, _, columns)), conflicts)| Shard {
+
+        let mut shards = Vec::new();
+        let parts = found.into_iter().zip(schemas).zip(conflicts).zip(datasets);
+        for ((((name, uri), (_, _, columns)), conflicts), dataset) in parts {
+            shards.push(Shard {
                 name,
                 uri,
+                variables: variables_to_read(&columns).into_iter().collect(),
                 columns,
                 conflicts,
-            })
-            .collect();
+                dataset: Arc::new(Mutex::new(Arc::new(dataset))),
+                summaries: Arc::default(),
+            });
+        }
         Ok(Arc::new(LanceNdTable {
             location,
             shards,
-            storage,
+            sharded,
             schema: Arc::new(Schema::new(fields)),
             columns: columns.into(),
-            partitions,
-            metadata_cache,
-            scan,
+            partitions: options.partitions,
+            scan: options.scan,
         }))
-    }
-}
-
-/// The whole number of option `key`, from `min` to `max`. `None` when the option is absent.
-fn number_option(
-    cmd: &CreateExternalTable,
-    key: &str,
-    min: usize,
-    max: usize,
-) -> Result<Option<usize>> {
-    match table_option(cmd, key) {
-        None => Ok(None),
-        Some(text) => match text.parse::<usize>() {
-            Ok(value) if (min..=max).contains(&value) => Ok(Some(value)),
-            _ => plan_err!("lance_nd: {key} must be {min} to {max}, not `{text}`"),
-        },
     }
 }
 
@@ -187,19 +286,210 @@ pub struct Shard {
     pub columns: Vec<Column>,
     /// The columns whose type the table type does not hold, and `true` when Arrow can cast them.
     pub conflicts: HashMap<String, bool>,
+    /// The variables of this shard at CREATE.
+    pub variables: HashSet<String>,
+    /// The newest version of the shard that a CREATE or a scan read.
+    pub dataset: Arc<Mutex<Arc<Dataset>>>,
+    /// The bounds of the stats columns of each fragment that a scan read.
+    pub summaries: Arc<Summaries>,
 }
 
-/// A lance-nd table, or a set of shards. Each scan opens the latest version of each shard.
+impl Shard {
+    /// The latest version of the shard. An unchanged shard needs one list request and no read.
+    async fn latest(&self) -> Result<Arc<Dataset>> {
+        let known = Arc::clone(&self.dataset.lock().expect("no panic with the lock"));
+        let mut dataset = known.as_ref().clone();
+        if let Err(error) = dataset.checkout_latest().await {
+            return plan_err!("lance_nd: cannot open `{}`: {error}", self.uri);
+        }
+        if dataset.manifest_location().version == known.manifest_location().version {
+            return Ok(known);
+        }
+        let dataset = Arc::new(dataset);
+        *self.dataset.lock().expect("no panic with the lock") = Arc::clone(&dataset);
+        Ok(dataset)
+    }
+}
+
+/// The latest version of each of `shards`, at most `OPEN_AT_ONCE` at the same time.
+async fn latest_datasets(shards: &[&Shard]) -> Result<Vec<Arc<Dataset>>> {
+    let mut datasets = Vec::new();
+    for group in shards.chunks(OPEN_AT_ONCE) {
+        let mut refreshes = Vec::new();
+        for shard in group {
+            refreshes.push(shard.latest());
+        }
+        datasets.extend(try_join_all(refreshes).await?);
+    }
+    Ok(datasets)
+}
+
+/// All of `parts` joined with `AND`, or `None` without a part.
+fn and_all(parts: Vec<Expr>) -> Option<Expr> {
+    parts.into_iter().reduce(Expr::and)
+}
+
+/// The variable `v` of a filter `v IS NOT NULL`.
+fn not_null_variable(filter: &Expr) -> Option<&str> {
+    let Expr::IsNotNull(inner) = filter else {
+        return None;
+    };
+    match inner.as_ref() {
+        Expr::Column(column) => Some(column.name.as_str()),
+        _ => None,
+    }
+}
+
+/// `true` when `dataset` has the stored column `name`.
+fn has_column(dataset: &Dataset, name: &str) -> bool {
+    dataset
+        .schema()
+        .fields
+        .iter()
+        .any(|field| field.name == name)
+}
+
+/// A filter on the stats columns that keeps only the rows with each variable `v` of a filter
+/// `v IS NOT NULL`. The stats column of `v` is null in a row without `v`.
+fn present_filter(shard: &Shard, dataset: &Dataset, filters: &[Expr]) -> Option<Expr> {
+    let mut parts = Vec::new();
+    for filter in filters {
+        let Some(variable) = not_null_variable(filter) else {
+            continue;
+        };
+        let stats = lance_nd::stats_column(variable);
+        if shard.variables.contains(variable) && has_column(dataset, &stats) {
+            parts.push(Expr::Column(DfColumn::new_unqualified(stats)).is_not_null());
+        }
+    }
+    and_all(parts)
+}
+
+/// `true` when `filter` reads a column of `shard` whose type is not the table type.
+fn reads_conflict(shard: &Shard, filter: &Expr) -> bool {
+    let columns = filter.column_refs();
+    columns
+        .iter()
+        .any(|column| shard.conflicts.contains_key(&column.name))
+}
+
+/// The filter of `filters` on the Lance columns of `shard`.
+fn lance_filter(shard: &Shard, filters: &[Expr]) -> Option<Expr> {
+    let mut parts = Vec::new();
+    for filter in filters {
+        // Lance filters on the stored type, so a conflict column gets no filter.
+        if reads_conflict(shard, filter) {
+            continue;
+        }
+        if let Some(part) = to_lance(filter, &shard.columns) {
+            parts.push(part);
+        }
+    }
+    and_all(parts)
+}
+
+/// The source of each of `columns` in `shard`.
+fn shard_columns(shard: &Shard, columns: &Arc<[Column]>) -> Arc<[Column]> {
+    // Most shards have no conflict and share the columns.
+    if shard.conflicts.is_empty() {
+        return Arc::clone(columns);
+    }
+    let mut own = Vec::new();
+    for column in columns.iter() {
+        match shard.conflicts.get(&column.name()) {
+            // Arrow has no cast to the table type, so the column is null.
+            Some(false) => own.push(Column::Absent),
+            _ => own.push(column.clone()),
+        }
+    }
+    own.into()
+}
+
+/// What a scan of `columns` with `filters` reads from `shard`, with no fragment yet.
+fn shard_part(
+    shard: &Shard,
+    dataset: &Arc<Dataset>,
+    columns: &Arc<[Column]>,
+    filters: &[Expr],
+) -> ShardPart {
+    let columns = shard_columns(shard, columns);
+    let mut read = Vec::new();
+    for variable in variables_to_read(&columns) {
+        if shard.variables.contains(&variable) {
+            read.push(variable);
+        }
+    }
+    ShardPart {
+        name: Arc::from(shard.name.as_str()),
+        dataset: Arc::clone(dataset),
+        fragments: Vec::new(),
+        present: present_filter(shard, dataset, filters),
+        filter: lance_filter(shard, filters),
+        read,
+        columns,
+    }
+}
+
+/// The fragments that the scan reads, each with the index of its shard. A fragment whose
+/// stats bounds cannot match the filter of its shard gets no scan.
+async fn kept_fragments(
+    shards: &[&Shard],
+    datasets: &[Arc<Dataset>],
+    parts: &[ShardPart],
+) -> Result<Vec<(usize, Fragment)>> {
+    let mut checks = Vec::new();
+    for ((shard, dataset), part) in shards.iter().zip(datasets).zip(parts) {
+        checks.push(kept(
+            dataset,
+            &shard.summaries,
+            part.filter.as_ref(),
+            part.present.as_ref(),
+        ));
+    }
+    let mut items = Vec::new();
+    let mut index = 0;
+    let mut checks = checks.into_iter();
+    loop {
+        let group: Vec<_> = checks.by_ref().take(OPEN_AT_ONCE).collect();
+        if group.is_empty() {
+            return Ok(items);
+        }
+        for fragments in try_join_all(group).await? {
+            for fragment in fragments {
+                items.push((index, fragment));
+            }
+            index += 1;
+        }
+    }
+}
+
+/// The shard parts of one partition, from its fragments in `group`.
+fn partition_parts(group: Vec<(usize, Fragment)>, parts: &[ShardPart]) -> Vec<ShardPart> {
+    let mut own: Vec<ShardPart> = Vec::new();
+    let mut last = None;
+    for (index, fragment) in group {
+        // Each group is sorted by shard, so a new shard starts a new part.
+        match own.last_mut() {
+            Some(part) if last == Some(index) => part.fragments.push(fragment),
+            _ => own.push(ShardPart {
+                fragments: vec![fragment],
+                ..parts[index].clone()
+            }),
+        }
+        last = Some(index);
+    }
+    own
+}
+
+/// A lance-nd table, or a set of shards. Each scan reads the latest version of each shard.
 pub struct LanceNdTable {
     location: String,
     shards: Vec<Shard>,
-    /// Lance storage options, for example the credentials of an object store.
-    storage: HashMap<String, String>,
+    /// `true` when the LOCATION has a wildcard. The table then has the `__shard` column.
+    sharded: bool,
     schema: SchemaRef,
     columns: Arc<[Column]>,
     partitions: Option<usize>,
-    /// The Lance metadata cache of one scan, in bytes.
-    metadata_cache: usize,
     scan: ScanOptions,
 }
 
@@ -208,6 +498,40 @@ impl fmt::Debug for LanceNdTable {
         f.debug_struct("LanceNdTable")
             .field("location", &self.location)
             .finish()
+    }
+}
+
+impl LanceNdTable {
+    /// How the scan can use `filter`.
+    fn pushdown(&self, filter: &Expr) -> TableProviderFilterPushDown {
+        if to_lance(filter, &self.columns).is_some() {
+            // DataFusion applies an Inexact filter again, so Lance may keep extra rows.
+            return TableProviderFilterPushDown::Inexact;
+        }
+        // All rows of a shard have the same `__shard`, so the shard selection is exact.
+        if self.sharded && on_shard_only(filter) {
+            return TableProviderFilterPushDown::Exact;
+        }
+        TableProviderFilterPushDown::Unsupported
+    }
+
+    /// The shards that `filters` select.
+    fn selected_shards(&self, filters: &[Expr]) -> Result<Vec<&Shard>> {
+        // In a table without shards, `__shard` can be an ordinary variable.
+        if !self.sharded {
+            return Ok(self.shards.iter().collect());
+        }
+        selected(&self.shards, &shard_filter(filters))
+    }
+
+    /// The columns of `indices`, as a schema and as their sources.
+    fn projected(&self, indices: &[usize]) -> Result<(SchemaRef, Arc<[Column]>)> {
+        let schema = Arc::new(self.schema.project(indices)?);
+        let mut columns = Vec::new();
+        for index in indices {
+            columns.push(self.columns[*index].clone());
+        }
+        Ok((schema, columns.into()))
     }
 }
 
@@ -225,17 +549,11 @@ impl TableProvider for LanceNdTable {
         &self,
         filters: &[&Expr],
     ) -> Result<Vec<TableProviderFilterPushDown>> {
-        let sharded = self.columns.contains(&Column::Shard);
-        // DataFusion applies each Inexact filter again, so Lance may keep extra rows.
-        Ok(filters
-            .iter()
-            .map(|f| match to_lance(f, &self.columns) {
-                // All rows of a shard have the same `__shard`, so the shard selection is exact.
-                None if sharded && on_shard_only(f) => TableProviderFilterPushDown::Exact,
-                Some(_) => TableProviderFilterPushDown::Inexact,
-                None => TableProviderFilterPushDown::Unsupported,
-            })
-            .collect())
+        let mut answers = Vec::new();
+        for filter in filters {
+            answers.push(self.pushdown(filter));
+        }
+        Ok(answers)
     }
 
     async fn scan(
@@ -245,105 +563,35 @@ impl TableProvider for LanceNdTable {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        // In a table without shards, `__shard` can be an ordinary variable.
-        let shards = match self.columns.contains(&Column::Shard) {
-            true => selected(&self.shards, &shard_filter(filters))?,
-            false => self.shards.iter().collect(),
+        // A scan of no column, such as `count(*)`, has no grid to count.
+        let Some(indices) = projection.filter(|indices| !indices.is_empty()) else {
+            return plan_err!(
+                "lance_nd: the query selects no column of the table. Select one column or more. \
+                 `count(*)` is not available, use `count(<variable>)`"
+            );
         };
-        let uris: Vec<String> = shards.iter().map(|shard| shard.uri.clone()).collect();
-        // All shards and partitions of the scan share one cache, freed when the query ends.
-        let session = lance_session(self.metadata_cache);
-        let datasets: Vec<Arc<Dataset>> = stream::iter(uris)
-            .map(|uri| {
-                let storage = self.storage.clone();
-                let session = Arc::clone(&session);
-                async move { open(&uri, &storage, session).await.map(Arc::new) }
-            })
-            .buffered(OPEN_AT_ONCE)
-            .try_collect()
-            .await?;
-        let (schema, columns): (SchemaRef, Arc<[Column]>) = match projection {
-            Some(indices) => (
-                Arc::new(self.schema.project(indices)?),
-                indices.iter().map(|i| self.columns[*i].clone()).collect(),
-            ),
-            None => (Arc::clone(&self.schema), Arc::clone(&self.columns)),
+        let (schema, columns) = self.projected(indices)?;
+        let shards = self.selected_shards(filters)?;
+        let datasets = latest_datasets(&shards).await?;
+
+        let mut parts = Vec::new();
+        for (shard, dataset) in shards.iter().zip(&datasets) {
+            parts.push(shard_part(shard, dataset, &columns, filters));
+        }
+        let items = kept_fragments(&shards, &datasets, &parts).await?;
+
+        let count = match self.partitions {
+            Some(count) => count,
+            None => state.config().target_partitions(),
         };
-        let read = variables_to_read(&columns);
-        let parts: Vec<ShardPart> = shards
-            .iter()
-            .zip(&datasets)
-            .map(|(shard, dataset)| {
-                // Most shards have no conflict and share the columns and the read list.
-                let (columns, read) = match shard.conflicts.is_empty() {
-                    true => (Arc::clone(&columns), read.clone()),
-                    false => {
-                        let own: Arc<[Column]> = columns
-                            .iter()
-                            .map(|column| match shard.conflicts.get(&column.name()) {
-                                // Arrow has no cast to the table type, so the column is null.
-                                Some(false) => Column::Absent,
-                                _ => column.clone(),
-                            })
-                            .collect();
-                        let read = variables_to_read(&own);
-                        (own, read)
-                    }
-                };
-                ShardPart {
-                    name: Arc::from(shard.name.as_str()),
-                    dataset: Arc::clone(dataset),
-                    fragments: Vec::new(),
-                    // Lance filters on the stored type, so a conflict column gets no filter.
-                    filter: filters
-                        .iter()
-                        .filter(|f| {
-                            let mut refs = f.column_refs().into_iter();
-                            !refs.any(|c| shard.conflicts.contains_key(&c.name))
-                        })
-                        .filter_map(|f| to_lance(f, &shard.columns))
-                        .reduce(Expr::and),
-                    read: read
-                        .into_iter()
-                        .filter(|name| shard.columns.contains(&Column::Variable(name.clone())))
-                        .collect(),
-                    columns,
-                }
-            })
-            .collect();
-        let items: Vec<(usize, Fragment)> = datasets
-            .iter()
-            .enumerate()
-            .flat_map(|(index, dataset)| {
-                dataset.fragments().iter().map(move |f| (index, f.clone()))
-            })
-            .collect();
-        let count = self
-            .partitions
-            .unwrap_or_else(|| state.config().target_partitions());
-        let partitions = fragment_groups(items, count)
-            .into_iter()
-            .map(|group| {
-                let mut own: Vec<ShardPart> = Vec::new();
-                for (index, fragment) in group {
-                    // Each group is sorted by shard, so a new shard starts a new part.
-                    match own.last_mut() {
-                        Some(part) if Arc::ptr_eq(&part.dataset, &datasets[index]) => {
-                            part.fragments.push(fragment)
-                        }
-                        _ => own.push(ShardPart {
-                            fragments: vec![fragment],
-                            ..parts[index].clone()
-                        }),
-                    }
-                }
-                Arc::new(LanceNdPartition {
-                    parts: own,
-                    schema: Arc::clone(&schema),
-                    scan: self.scan,
-                }) as Arc<dyn PartitionStream>
-            })
-            .collect();
+        let mut partitions: Vec<Arc<dyn PartitionStream>> = Vec::new();
+        for group in fragment_groups(items, count) {
+            partitions.push(Arc::new(LanceNdPartition {
+                parts: partition_parts(group, &parts),
+                schema: Arc::clone(&schema),
+                scan: self.scan,
+            }));
+        }
         let exec = StreamingTableExec::try_new(
             schema,
             partitions,
@@ -364,7 +612,13 @@ fn on_shard_only(expr: &Expr) -> bool {
 
 /// The filters that use only the column `__shard`.
 fn shard_filter(filters: &[Expr]) -> Vec<&Expr> {
-    filters.iter().filter(|f| on_shard_only(f)).collect()
+    let mut found = Vec::new();
+    for filter in filters {
+        if on_shard_only(filter) {
+            found.push(filter);
+        }
+    }
+    found
 }
 
 /// The shards whose name makes each of `filters` true. A null result skips the shard.
@@ -380,15 +634,7 @@ fn selected<'a>(shards: &'a [Shard], filters: &[&Expr]) -> Result<Vec<&'a Shard>
     let planning = PhysicalPlanningContext::default();
     let mut keep = vec![true; shards.len()];
     for filter in filters {
-        let filter = (*filter)
-            .clone()
-            .transform(|e| match e {
-                Expr::Column(c) => Ok(Transformed::yes(Expr::Column(DfColumn::new_unqualified(
-                    c.name,
-                )))),
-                e => Ok(Transformed::no(e)),
-            })?
-            .data;
+        let filter = (*filter).clone().transform(unqualified)?.data;
         let result = create_physical_expr(&filter, &df_schema, &props, &planning)?
             .evaluate(&batch)?
             .into_array(batch.num_rows())?;
@@ -397,11 +643,24 @@ fn selected<'a>(shards: &'a [Shard], filters: &[&Expr]) -> Result<Vec<&'a Shard>
             *kept &= result.is_valid(index) && result.value(index);
         }
     }
-    Ok(shards
-        .iter()
-        .zip(keep)
-        .filter_map(|(shard, kept)| kept.then_some(shard))
-        .collect())
+    let mut found = Vec::new();
+    for (shard, kept) in shards.iter().zip(keep) {
+        if kept {
+            found.push(shard);
+        }
+    }
+    Ok(found)
+}
+
+/// `expr` with no table name, when `expr` is a column.
+fn unqualified(expr: Expr) -> Result<Transformed<Expr>> {
+    match expr {
+        Expr::Column(column) => {
+            let column = DfColumn::new_unqualified(column.name);
+            Ok(Transformed::yes(Expr::Column(column)))
+        }
+        other => Ok(Transformed::no(other)),
+    }
 }
 
 /// `items` round robin over at most `count` groups, each group sorted by shard. Always at least
@@ -422,13 +681,14 @@ fn fragment_groups(items: Vec<(usize, Fragment)>, count: usize) -> Vec<Vec<(usiz
 /// attribute. Each name comes once, in column order.
 fn variables_to_read(columns: &[Column]) -> Vec<String> {
     let mut read: Vec<String> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     for column in columns {
         let name = match column {
             Column::Variable(name) => name,
             Column::VariableAttribute { variable, .. } => variable,
             Column::Attribute(_) | Column::Shard | Column::Absent => continue,
         };
-        if !read.contains(name) {
+        if seen.insert(name) {
             read.push(name.clone());
         }
     }
@@ -437,22 +697,14 @@ fn variables_to_read(columns: &[Column]) -> Vec<String> {
 
 /// The table options that go to Lance as storage options.
 pub fn storage_options(options: &HashMap<String, String>) -> HashMap<String, String> {
-    options
-        .iter()
-        .map(|(key, value)| (key.strip_prefix("format.").unwrap_or(key), value))
-        .filter(|(key, _)| {
-            ![
-                PARTITIONS,
-                WIDEN_TYPES,
-                ON_CONFLICT,
-                METADATA_CACHE_MB,
-                READ_AHEAD,
-                BATCH_ROWS,
-            ]
-            .contains(key)
-        })
-        .map(|(key, value)| (key.to_string(), value.clone()))
-        .collect()
+    let mut storage = HashMap::new();
+    for (key, value) in options {
+        let key = key.strip_prefix("format.").unwrap_or(key);
+        if !PLUGIN_OPTIONS.contains(&key) {
+            storage.insert(key.to_string(), value.clone());
+        }
+    }
+    storage
 }
 
 /// A Lance session whose metadata cache holds at most `metadata_cache` bytes.
@@ -471,12 +723,13 @@ async fn open(
     storage: &HashMap<String, String>,
     session: Arc<LanceSession>,
 ) -> Result<Dataset> {
-    DatasetBuilder::from_uri(uri)
+    let builder = DatasetBuilder::from_uri(uri)
         .with_storage_options(storage.clone())
-        .with_session(session)
-        .load()
-        .await
-        .map_err(|e| plan_datafusion_err!("lance_nd: cannot open `{uri}`: {e}"))
+        .with_session(session);
+    match builder.load().await {
+        Ok(dataset) => Ok(dataset),
+        Err(error) => plan_err!("lance_nd: cannot open `{uri}`: {error}"),
+    }
 }
 
 /// Returns every table type of the plugin.
@@ -486,139 +739,62 @@ pub fn tables() -> Vec<TableType> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use beacon_plugin_sdk::datafusion::arrow::array::{
-        AsArray, Int32Array, RecordBatch, RecordBatchIterator, TimestampNanosecondArray,
+        BooleanArray, Int32Array, RecordBatchIterator, TimestampNanosecondArray,
+        TimestampSecondArray,
     };
-    use beacon_plugin_sdk::datafusion::arrow::datatypes::{DataType, Field, Float64Type, Schema};
+    use beacon_plugin_sdk::datafusion::arrow::datatypes::{Float64Type, Int64Type, TimeUnit};
     use beacon_plugin_sdk::datafusion::physical_plan::collect;
     use beacon_plugin_sdk::datafusion::prelude::SessionContext;
-    use nd_arrow_array::{Attributes, Dimensions, NdArrowArray};
-    use std::collections::HashMap;
+    use futures::stream;
+    use nd_arrow_array::Attributes;
+    use tempfile::{TempDir, tempdir};
 
     use super::*;
-
     use crate::fixture::{
-        field_type, row, row0, row1, row2, session, write_fixture, write_rows, write_rows_with,
-        write_shards, write_table,
+        array, field_type, floats, row, row0, row1, row2, session, write_fixture, write_pair,
+        write_rows, write_rows_with, write_shards,
     };
 
-    async fn create(sql: &str) -> String {
+    /// The CREATE statement of table `t` at `location`. `options` is the text in `OPTIONS (...)`.
+    fn create_sql(location: &str, options: &str) -> String {
+        let options = match options {
+            "" => String::new(),
+            options => format!(" OPTIONS ({options})"),
+        };
+        format!("CREATE EXTERNAL TABLE t STORED AS lance_nd LOCATION '{location}'{options}")
+    }
+
+    /// A session with table `t` at `location`.
+    async fn open(location: &str, options: &str) -> SessionContext {
         let ctx = session();
-        ctx.sql(sql).await.unwrap_err().to_string()
-    }
-
-    #[tokio::test]
-    async fn create_infers_the_schema() {
-        let dir = tempfile::tempdir().unwrap();
-        let uri = write_fixture(dir.path()).await;
-        let ctx = session();
-        let sql = format!("CREATE EXTERNAL TABLE t STORED AS lance_nd LOCATION '{uri}'");
-        ctx.sql(&sql).await.unwrap();
-        let schema = ctx.table("t").await.unwrap().schema().as_arrow().clone();
-        let mut names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
-        assert_eq!(names.pop(), Some(".id"));
-        assert_eq!(names.pop(), Some("temperature.units"));
-        names.sort();
-        assert_eq!(names, ["pressure", "temperature", "x", "y"]);
-        assert_eq!(field_type(&schema, ".id"), DataType::Utf8);
-        assert_eq!(field_type(&schema, "temperature.units"), DataType::Utf8);
-        assert_eq!(field_type(&schema, "temperature"), DataType::Float32);
-        assert_eq!(field_type(&schema, "x"), DataType::Float64);
-    }
-
-    #[tokio::test]
-    async fn missing_dataset_is_an_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let uri = dir.path().join("none.lance");
-        let sql = format!(
-            "CREATE EXTERNAL TABLE t STORED AS lance_nd LOCATION '{}'",
-            uri.display()
-        );
-        let error = create(&sql).await;
-        assert!(error.contains("none.lance"), "{error}");
-    }
-
-    #[tokio::test]
-    async fn a_column_list_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        let uri = write_fixture(dir.path()).await;
-        let sql = format!("CREATE EXTERNAL TABLE t (a INT) STORED AS lance_nd LOCATION '{uri}'");
-        let error = create(&sql).await;
-        assert!(error.contains("infers its columns"), "{error}");
-    }
-
-    #[tokio::test]
-    async fn partitions_must_be_in_range() {
-        let dir = tempfile::tempdir().unwrap();
-        let uri = write_fixture(dir.path()).await;
-        let sql = format!(
-            "CREATE EXTERNAL TABLE t STORED AS lance_nd LOCATION '{uri}' \
-             OPTIONS ('partitions' '0')"
-        );
-        let error = create(&sql).await;
-        assert!(error.contains("must be 1 to 512"), "{error}");
-    }
-
-    #[tokio::test]
-    async fn metadata_cache_must_be_a_size() {
-        let dir = tempfile::tempdir().unwrap();
-        let uri = write_fixture(dir.path()).await;
-        let sql = format!(
-            "CREATE EXTERNAL TABLE t STORED AS lance_nd LOCATION '{uri}'              OPTIONS ('metadata_cache_mb' 'big')"
-        );
-        let error = create(&sql).await;
-        assert!(error.contains("metadata_cache_mb must be 0 to"), "{error}");
-    }
-
-    #[tokio::test]
-    async fn without_metadata_cache_gives_the_same_result() {
-        let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let cached = table(&one, "").await;
-        let uncached = table(&two, "OPTIONS ('metadata_cache_mb' '0', 'partitions' '3')").await;
-        let sql = "SELECT sum(temperature) FROM t";
-        assert_eq!(number(&cached, sql).await, number(&uncached, sql).await);
-    }
-
-    #[tokio::test]
-    async fn scan_options_must_be_in_range() {
-        let dir = tempfile::tempdir().unwrap();
-        let uri = write_fixture(dir.path()).await;
-        for (option, expected) in [
-            ("'read_ahead' '0'", "read_ahead must be 1 to 16, not `0`"),
-            (
-                "'batch_rows' '2000'",
-                "batch_rows must be 1 to 1024, not `2000`",
-            ),
-        ] {
-            let sql = format!(
-                "CREATE EXTERNAL TABLE t STORED AS lance_nd LOCATION '{uri}' OPTIONS ({option})"
-            );
-            let error = create(&sql).await;
-            assert!(error.contains(expected), "{error}");
-        }
-    }
-
-    #[tokio::test]
-    async fn scan_options_give_the_same_result() {
-        let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let default = table(&one, "").await;
-        let other = table(&two, "OPTIONS ('read_ahead' '4', 'batch_rows' '2')").await;
-        for sql in ["SELECT sum(temperature) FROM t", "SELECT count(*) FROM t"] {
-            assert_eq!(
-                number(&default, sql).await,
-                number(&other, sql).await,
-                "{sql}"
-            );
-        }
-    }
-
-    /// A session with table `t` over the fixture, with `options` as the OPTIONS clause.
-    async fn table(dir: &tempfile::TempDir, options: &str) -> SessionContext {
-        let uri = write_fixture(dir.path()).await;
-        let ctx = session();
-        let sql = format!("CREATE EXTERNAL TABLE t STORED AS lance_nd LOCATION '{uri}' {options}");
-        ctx.sql(&sql).await.unwrap();
+        ctx.sql(&create_sql(location, options)).await.unwrap();
         ctx
+    }
+
+    /// A session with table `t` over the fixture.
+    async fn table(dir: &TempDir, options: &str) -> SessionContext {
+        open(&write_fixture(dir.path()).await, options).await
+    }
+
+    /// A session with table `t` over the fixture with stats, and one scan partition.
+    async fn stats_table(dir: &TempDir) -> SessionContext {
+        let uri = write_rows_with(dir.path(), vec![row0(), row1(), row2()], true).await;
+        open(&uri, "'partitions' '1'").await
+    }
+
+    /// The error of the CREATE at `location`.
+    async fn create_error(location: &str, options: &str) -> String {
+        let result = session().sql(&create_sql(location, options)).await;
+        result.unwrap_err().to_string()
+    }
+
+    /// The error of the query `sql`.
+    async fn query_error(ctx: &SessionContext, sql: &str) -> String {
+        let result = ctx.sql(sql).await.unwrap().collect().await;
+        result.unwrap_err().to_string()
     }
 
     async fn rows(ctx: &SessionContext, sql: &str) -> usize {
@@ -632,168 +808,358 @@ mod tests {
         batches[0].column(0).as_primitive::<Float64Type>().value(0)
     }
 
-    #[tokio::test]
-    async fn count_star_counts_datasets() {
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = table(&dir, "").await;
-        assert_eq!(number(&ctx, "SELECT count(*) FROM t").await, 3.0);
-        // Row 1 has no temperature: one cell with a null.
-        assert_eq!(
-            number(&ctx, "SELECT count(*) FROM t WHERE temperature IS NOT NULL").await,
-            20.0
-        );
+    async fn column_type(ctx: &SessionContext, name: &str) -> DataType {
+        field_type(ctx.table("t").await.unwrap().schema().as_arrow(), name)
     }
 
-    #[tokio::test]
-    async fn selected_variables_set_the_grid() {
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = table(&dir, "").await;
-        assert_eq!(rows(&ctx, r#"SELECT x FROM t WHERE ".id" = 'a'"#).await, 3);
-        assert_eq!(
-            rows(&ctx, r#"SELECT x, temperature FROM t WHERE ".id" = 'a'"#).await,
-            12
-        );
-        // An attribute of a variable does not add the dimensions of the variable.
-        let sql = r#"SELECT x, "temperature.units" FROM t WHERE ".id" = 'a'"#;
-        assert_eq!(rows(&ctx, sql).await, 3);
+    /// The first `StreamingTableExec` in `plan`.
+    fn scan_node(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPlan>> {
+        if plan.downcast_ref::<StreamingTableExec>().is_some() {
+            return Some(Arc::clone(plan));
+        }
+        plan.children().into_iter().find_map(scan_node)
     }
 
-    #[tokio::test]
-    async fn different_grids_are_an_error() {
-        let dir = tempfile::tempdir().unwrap();
-        // One partition reads row 0 first, so the error names its grid.
-        let ctx = table(&dir, "OPTIONS ('partitions' '1')").await;
-        let error = ctx
-            .sql("SELECT x, y FROM t")
+    /// The scan node of `sql`.
+    async fn scan(ctx: &SessionContext, sql: &str) -> Arc<dyn ExecutionPlan> {
+        let frame = ctx.sql(sql).await.unwrap();
+        scan_node(&frame.create_physical_plan().await.unwrap()).unwrap()
+    }
+
+    /// The flat rows of the scan node alone, without the filter of DataFusion.
+    async fn scan_rows(ctx: &SessionContext, sql: &str) -> usize {
+        let batches = collect(scan(ctx, sql).await, ctx.task_ctx()).await.unwrap();
+        batches.iter().map(|b| b.num_rows()).sum()
+    }
+
+    /// The scan partitions of `sql` as debug text: the fragments of each shard.
+    async fn scan_partitions(ctx: &SessionContext, sql: &str) -> Vec<String> {
+        let scan = scan(ctx, sql).await;
+        let exec = scan.downcast_ref::<StreamingTableExec>().unwrap();
+        exec.partitions().iter().map(|p| format!("{p:?}")).collect()
+    }
+
+    /// Checks each case: a query, the rows of its scan node alone, and the rows of its result.
+    async fn check(ctx: &SessionContext, cases: &[(&str, usize, usize)]) {
+        for (sql, scanned, result) in cases {
+            assert_eq!(scan_rows(ctx, sql).await, *scanned, "scan of {sql}");
+            assert_eq!(rows(ctx, sql).await, *result, "{sql}");
+        }
+    }
+
+    /// Adds `row` to the table at `uri` in a new commit.
+    async fn append(uri: &str, row: nd_arrow_array::NdRecordBatch, stats: bool) {
+        let options = lance_nd::WriteOptions {
+            mode: lance_nd::WriteMode::Append,
+            stats,
+            ..lance_nd::WriteOptions::default()
+        };
+        Box::pin(lance_nd::write(uri, stream::iter([Ok(row)]), &options))
             .await
-            .unwrap()
-            .collect()
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("no common grid"), "{error}");
-        assert!(
-            error.contains("(x=3): x") && error.contains("(y=4): y"),
-            "{error}"
-        );
-    }
-
-    #[tokio::test]
-    async fn filter_on_a_variable() {
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = table(&dir, "").await;
-        let sql = "SELECT count(*) FROM t WHERE temperature >= 100";
-        assert_eq!(number(&ctx, sql).await, 8.0);
-    }
-
-    #[tokio::test]
-    async fn sum_over_rows() {
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = table(&dir, "").await;
-        assert_eq!(number(&ctx, "SELECT sum(pressure) FROM t").await, 6.0);
-    }
-
-    #[tokio::test]
-    async fn limit_stops_early() {
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = table(&dir, "").await;
-        assert_eq!(rows(&ctx, "SELECT * FROM t LIMIT 5").await, 5);
-    }
-
-    #[tokio::test]
-    async fn partitions_give_the_same_result() {
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = table(&dir, "OPTIONS ('partitions' '4')").await;
-        assert_eq!(number(&ctx, "SELECT count(*) FROM t").await, 3.0);
-        assert_eq!(
-            number(&ctx, "SELECT sum(temperature) FROM t").await,
-            66.0 + 828.0
-        );
-    }
-
-    #[tokio::test]
-    async fn pushed_filter_gives_the_same_rows() {
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = table(&dir, "").await;
-        let sql = r#"SELECT count(*) FROM t WHERE ".id" IN ('a', 'c')"#;
-        assert_eq!(number(&ctx, sql).await, 2.0);
-        assert_eq!(scan_rows(&ctx, sql).await, 2);
-    }
-
-    #[tokio::test]
-    async fn keyword_attribute_is_pushed() {
-        let dir = tempfile::tempdir().unwrap();
-        let attributes = Attributes::new().with("id", "a").with("null", "k");
-        let uri = write_rows(dir.path(), vec![row0().with_attributes(attributes), row1()]).await;
-        let ctx = session();
-        let sql = format!("CREATE EXTERNAL TABLE t STORED AS lance_nd LOCATION '{uri}'");
-        ctx.sql(&sql).await.unwrap();
-        let sql = r#"SELECT count(*) FROM t WHERE ".null" = 'k'"#;
-        assert_eq!(number(&ctx, sql).await, 1.0);
-        assert_eq!(scan_rows(&ctx, sql).await, 1);
-    }
-
-    #[tokio::test]
-    async fn non_nd_table_error_names_the_uri() {
-        let dir = tempfile::tempdir().unwrap();
-        let uri = dir.path().join("plain.lance").to_str().unwrap().to_string();
-        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, true)]));
-        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vec![1]))])
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn create_infers_the_schema() {
+        let dir = tempdir().unwrap();
+        let ctx = table(&dir, "").await;
+        let schema = ctx.table("t").await.unwrap().schema().as_arrow().clone();
+        let mut names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+        assert_eq!(names.pop(), Some(".id"));
+        assert_eq!(names.pop(), Some("temperature.units"));
+        names.sort();
+        // One location has no `__shard` column.
+        assert_eq!(names, ["pressure", "temperature", "x", "y"]);
+        assert_eq!(field_type(&schema, ".id"), DataType::Utf8);
+        assert_eq!(field_type(&schema, "temperature.units"), DataType::Utf8);
+        assert_eq!(field_type(&schema, "temperature"), DataType::Float32);
+        assert_eq!(field_type(&schema, "x"), DataType::Float64);
+    }
+
+    #[tokio::test]
+    async fn bad_create_is_an_error() {
+        let dir = tempdir().unwrap();
+        let uri = write_fixture(dir.path()).await;
+        let cases = [
+            ("'partitions' '0'", "partitions must be 1 to 512"),
+            (
+                "'metadata_cache_mb' 'big'",
+                "metadata_cache_mb must be 0 to",
+            ),
+            ("'read_ahead' '0'", "read_ahead must be 1 to 16, not `0`"),
+            (
+                "'batch_rows' '2000'",
+                "batch_rows must be 1 to 1024, not `2000`",
+            ),
+            (
+                "'skip_unbroadcastable' 'maybe'",
+                "skip_unbroadcastable must be true or false",
+            ),
+            ("'widen_types' 'yes'", "widen_types must be true or false"),
+            (
+                "'type_widening_on_conflict' 'numpy'",
+                "must be fail or take_first",
+            ),
+        ];
+        for (options, expected) in cases {
+            let error = create_error(&uri, options).await;
+            assert!(error.contains(expected), "{error}");
+        }
+        let sql = create_sql(&uri, "").replace("TABLE t", "TABLE t (a INT)");
+        let error = session().sql(&sql).await.unwrap_err().to_string();
+        assert!(error.contains("infers its columns"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn create_error_names_the_table() {
+        let dir = tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        let error = create_error(&path("none.lance"), "").await;
+        assert!(error.contains("none.lance"), "{error}");
+        // A Lance table that is not a lance-nd table.
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, true)]));
+        let values = Arc::new(Int32Array::from(vec![1]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![values]).unwrap();
         let reader = RecordBatchIterator::new([Ok(batch)], schema);
-        Dataset::write(reader, &uri, None).await.unwrap();
-        let sql = format!("CREATE EXTERNAL TABLE t STORED AS lance_nd LOCATION '{uri}'");
-        let error = create(&sql).await;
+        Dataset::write(reader, &path("plain.lance"), None)
+            .await
+            .unwrap();
+        let error = create_error(&path("plain.lance"), "").await;
+        assert!(error.contains("plain.lance"), "{error}");
+        // The same table as a shard that matches the wildcard.
+        let location = write_shards(dir.path()).await;
+        let error = create_error(&location, "").await;
         assert!(error.contains("plain.lance"), "{error}");
     }
 
     #[tokio::test]
-    async fn filter_on_a_variable_attribute() {
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = table(&dir, "").await;
-        let sql = r#"SELECT count(*) FROM t WHERE "temperature.units" = 'C'"#;
-        assert_eq!(number(&ctx, sql).await, 1.0);
-        assert_eq!(scan_rows(&ctx, sql).await, 1);
-    }
-
-    #[tokio::test]
-    async fn select_a_variable_attribute() {
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = table(&dir, "").await;
-        let sql = r#"SELECT DISTINCT "temperature.units" FROM t WHERE ".id" = 'b'"#;
-        let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
-        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
-        assert_eq!(batches[0].column(0).null_count(), 1);
-    }
-
-    /// The error of a CREATE at `location`, or `None` when it runs past 20 seconds.
-    async fn create_error(location: &str, options: &str) -> Option<String> {
-        let ctx = session();
-        let sql = format!(
-            "CREATE EXTERNAL TABLE t STORED AS lance_nd LOCATION '{location}' OPTIONS ({options})"
-        );
-        let run = async { ctx.sql(&sql).await.map(|_| ()) };
-        match tokio::time::timeout(std::time::Duration::from_secs(20), run).await {
-            Ok(result) => Some(result.unwrap_err().to_string()),
-            Err(_) => None,
+    async fn options_give_the_same_result() {
+        for options in [
+            "",
+            "'partitions' '4'",
+            "'metadata_cache_mb' '0', 'partitions' '3'",
+            "'read_ahead' '4', 'batch_rows' '2'",
+        ] {
+            let dir = tempdir().unwrap();
+            let ctx = table(&dir, options).await;
+            let count = number(&ctx, r#"SELECT count(".id") FROM t"#).await;
+            assert_eq!(count, 3.0, "{options}");
+            let sum = number(&ctx, "SELECT sum(temperature) FROM t").await;
+            assert_eq!(sum, 66.0 + 828.0, "{options}");
         }
     }
 
     #[tokio::test]
-    async fn cloud_schemes_have_a_store() {
+    async fn scan_of_no_column_is_an_error() {
+        let dir = tempdir().unwrap();
+        let ctx = table(&dir, "").await;
+        for sql in ["SELECT count(*) FROM t", "SELECT 1 FROM t"] {
+            let error = query_error(&ctx, sql).await;
+            assert!(error.contains("selects no column"), "{error}");
+        }
+        // A filter on a variable gives the scan a column.
+        let sql = "SELECT count(*) FROM t WHERE temperature > 50";
+        assert_eq!(number(&ctx, sql).await, 8.0);
+    }
+
+    #[tokio::test]
+    async fn selected_variables_set_the_grid() {
+        let dir = tempdir().unwrap();
+        let ctx = table(&dir, "").await;
         let cases = [
+            (r#"SELECT x FROM t WHERE ".id" = 'a'"#, 3),
+            (r#"SELECT x, temperature FROM t WHERE ".id" = 'a'"#, 12),
+            // An attribute of a variable does not add the dimensions of the variable.
             (
-                "s3://bucket/t.lance",
-                "'aws_endpoint' 'http://127.0.0.1:9', 'aws_allow_http' 'true',                  'aws_region' 'us-east-1', 'aws_access_key_id' 'k',                  'aws_secret_access_key' 's', 'client_max_retries' '0'",
+                r#"SELECT x, "temperature.units" FROM t WHERE ".id" = 'a'"#,
+                3,
+            ),
+            // Row 1 has no temperature, so the attribute is one null.
+            (r#"SELECT "temperature.units" FROM t WHERE ".id" = 'b'"#, 1),
+            ("SELECT * FROM t LIMIT 5", 5),
+        ];
+        for (sql, expected) in cases {
+            assert_eq!(rows(&ctx, sql).await, expected, "{sql}");
+        }
+        let cases = [
+            ("SELECT sum(pressure) FROM t", 6.0),
+            (r#"SELECT count(".id") FROM t"#, 3.0),
+            // Row 1 has no temperature: one cell with a null.
+            (
+                r#"SELECT count(".id") FROM t WHERE temperature IS NOT NULL"#,
+                20.0,
             ),
             (
-                "az://container/t.lance",
-                "'azure_storage_account_name' 'account', 'azure_storage_account_key' 'a2V5',                  'client_max_retries' '0'",
+                r#"SELECT count("temperature.units") FROM t WHERE ".id" = 'b'"#,
+                0.0,
             ),
+        ];
+        for (sql, expected) in cases {
+            assert_eq!(number(&ctx, sql).await, expected, "{sql}");
+        }
+    }
+
+    #[tokio::test]
+    async fn skip_unbroadcastable_skips_a_row_with_no_common_grid() {
+        let dir = tempdir().unwrap();
+        let ctx = table(&dir, "'skip_unbroadcastable' 'true'").await;
+        // Rows 0 and 2 have `x` and `y` on different grids. Row 1 has no `x` and no `y`.
+        assert_eq!(rows(&ctx, "SELECT x, y FROM t").await, 1);
+        // A row with a common grid stays.
+        assert_eq!(rows(&ctx, "SELECT x, temperature FROM t").await, 12 + 1 + 8);
+        let sql = "SELECT count(*) FROM t WHERE x IS NOT NULL AND y IS NOT NULL";
+        assert_eq!(number(&ctx, sql).await, 0.0);
+    }
+
+    #[tokio::test]
+    async fn filters_without_stats_read_whole_rows() {
+        let dir = tempdir().unwrap();
+        let ctx = table(&dir, "'partitions' '1'").await;
+        let cases = [
+            (r#"SELECT ".id" FROM t WHERE ".id" IN ('a', 'c')"#, 2, 2),
+            (r#"SELECT ".id" FROM t WHERE NOT (".id" = 'a')"#, 2, 2),
+            (
+                r#"SELECT "temperature.units" FROM t WHERE "temperature.units" = 'C'"#,
+                1,
+                1,
+            ),
+            // 12 and 8 cells, and one cell for row 1, which has no temperature.
+            ("SELECT temperature FROM t WHERE temperature > 50", 21, 8),
+        ];
+        check(&ctx, &cases).await;
+        let sql = "SELECT temperature FROM t WHERE temperature > 50";
+        let partitions = scan_partitions(&ctx, sql).await;
+        assert!(partitions[0].contains("[0, 1, 2]"), "{partitions:?}");
+    }
+
+    #[tokio::test]
+    async fn filters_with_stats_skip_rows() {
+        let dir = tempdir().unwrap();
+        let ctx = stats_table(&dir).await;
+        let schema = ctx.table("t").await.unwrap().schema().as_arrow().clone();
+        let stats = |f: &Arc<Field>| f.name().contains("__stats__");
+        assert!(!schema.fields().iter().any(stats), "{schema:?}");
+        let cases = [
+            // Only row 2 has a temperature above 50. Row 1 has no temperature.
+            ("SELECT temperature FROM t WHERE temperature > 50", 8, 8),
+            // The scan reads row 0 whole.
+            ("SELECT temperature FROM t WHERE temperature < 5", 12, 5),
+            // DataFusion pushes `temperature <= 50`.
+            (
+                "SELECT temperature FROM t WHERE NOT (temperature > 50)",
+                12,
+                12,
+            ),
+            (
+                "SELECT temperature FROM t WHERE temperature BETWEEN 50 AND 200",
+                8,
+                8,
+            ),
+            // The attribute part keeps rows 0 and 2. The stats part keeps row 2.
+            (
+                r#"SELECT temperature FROM t WHERE ".id" IN ('a', 'c') AND temperature > 50"#,
+                8,
+                8,
+            ),
+            // Row 1 (one cell) by its id, row 2 (8 cells) by its stats.
+            (
+                r#"SELECT ".id", temperature FROM t WHERE ".id" = 'b' OR temperature > 50"#,
+                9,
+                9,
+            ),
+            (r#"SELECT ".id" FROM t WHERE ".id" LIKE 'c%'"#, 1, 1),
+            (
+                r#"SELECT ".id" FROM t WHERE CAST(".id" AS VARCHAR) = 'a'"#,
+                1,
+                1,
+            ),
+            // Row 1 has no temperature.
+            (
+                "SELECT temperature FROM t WHERE temperature IS NOT NULL",
+                20,
+                20,
+            ),
+            (
+                "SELECT x FROM t WHERE pressure IS NOT NULL AND pressure > 1",
+                3,
+                2,
+            ),
+        ];
+        check(&ctx, &cases).await;
+    }
+
+    #[tokio::test]
+    async fn fragment_without_a_match_gets_no_scan() {
+        let dir = tempdir().unwrap();
+        let ctx = stats_table(&dir).await;
+        let cases = [
+            ("SELECT temperature FROM t", "[0, 1, 2]"),
+            // Only the fragment of row 2 has a temperature above 50.
+            ("SELECT temperature FROM t WHERE temperature > 50", "[2]"),
+            // The bounds of the scan before are in memory for this scan.
+            ("SELECT temperature FROM t WHERE temperature < 5", "[0]"),
+            // Only the fragment of row 1 has a pressure.
+            ("SELECT pressure FROM t WHERE pressure IS NOT NULL", "[1]"),
+            // An attribute has no bounds, so all fragments stay.
+            (
+                r#"SELECT temperature FROM t WHERE ".id" = 'c'"#,
+                "[0, 1, 2]",
+            ),
+        ];
+        for (sql, fragments) in cases {
+            let partitions = scan_partitions(&ctx, sql).await;
+            assert_eq!(partitions.len(), 1, "{sql}");
+            assert!(partitions[0].contains(fragments), "{sql}: {partitions:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn query_reads_a_row_added_after_create() {
+        let dir = tempdir().unwrap();
+        let uri = write_rows_with(dir.path(), vec![row0(), row1()], true).await;
+        let ctx = open(&uri, "'partitions' '1'").await;
+        let all = "SELECT temperature FROM t";
+        let high = "SELECT temperature FROM t WHERE temperature > 50";
+        assert_eq!(rows(&ctx, all).await, 12 + 1);
+        assert_eq!(rows(&ctx, high).await, 0);
+        append(&uri, row2(), true).await;
+        // The table keeps the open shard, and each query gets its latest version.
+        assert_eq!(rows(&ctx, all).await, 12 + 1 + 8);
+        // The new fragment gets bounds.
+        let partitions = scan_partitions(&ctx, high).await;
+        assert!(partitions[0].contains("[2]"), "{partitions:?}");
+        assert_eq!(rows(&ctx, high).await, 8);
+    }
+
+    #[tokio::test]
+    async fn keyword_attribute_is_pushed() {
+        let dir = tempdir().unwrap();
+        let attributes = Attributes::new().with("id", "a").with("null", "k");
+        let uri = write_rows(dir.path(), vec![row0().with_attributes(attributes), row1()]).await;
+        let ctx = open(&uri, "").await;
+        check(
+            &ctx,
+            &[(r#"SELECT ".id" FROM t WHERE ".null" = 'k'"#, 1, 1)],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cloud_schemes_have_a_store() {
+        let s3 = "'aws_endpoint' 'http://127.0.0.1:9', 'aws_allow_http' 'true', \
+                  'aws_region' 'us-east-1', 'aws_access_key_id' 'k', \
+                  'aws_secret_access_key' 's', 'client_max_retries' '0'";
+        let azure = "'azure_storage_account_name' 'account', \
+                     'azure_storage_account_key' 'a2V5', 'client_max_retries' '0'";
+        let cases = [
+            ("s3://bucket/t.lance", s3),
+            ("az://container/t.lance", azure),
             ("gs://bucket/t.lance", "'client_max_retries' '0'"),
         ];
         for (location, options) in cases {
-            if let Some(error) = create_error(location, options).await {
+            // A CREATE that runs past 20 seconds has a store.
+            let run = create_error(location, options);
+            if let Ok(error) = tokio::time::timeout(Duration::from_secs(20), run).await {
                 assert!(
                     !error.contains("No object store provider"),
                     "{location}: {error}"
@@ -804,17 +1170,12 @@ mod tests {
 
     #[test]
     fn storage_options_skip_plugin_keys() {
-        let options = HashMap::from([
-            ("format.aws_region".to_string(), "eu-west-1".to_string()),
-            ("format.partitions".to_string(), "4".to_string()),
-            ("format.widen_types".to_string(), "true".to_string()),
-            (
-                "format.type_widening_on_conflict".to_string(),
-                "take_first".to_string(),
-            ),
-            ("format.metadata_cache_mb".to_string(), "16".to_string()),
-            ("aws_endpoint".to_string(), "http://minio:9000".to_string()),
-        ]);
+        let mut options = HashMap::new();
+        for key in PLUGIN_OPTIONS {
+            options.insert(format!("format.{key}"), "1".to_string());
+        }
+        options.insert("format.aws_region".to_string(), "eu-west-1".to_string());
+        options.insert("aws_endpoint".to_string(), "http://minio:9000".to_string());
         let storage = storage_options(&options);
         assert_eq!(storage.len(), 2);
         assert_eq!(storage["aws_region"], "eu-west-1");
@@ -822,293 +1183,67 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stats_column_is_not_a_variable() {
-        let dir = tempfile::tempdir().unwrap();
-        let uri = write_rows_with(dir.path(), vec![row0(), row1(), row2()], true).await;
-        let ctx = session();
-        let sql = format!("CREATE EXTERNAL TABLE t STORED AS lance_nd LOCATION '{uri}'");
-        ctx.sql(&sql).await.unwrap();
-        let schema = ctx.table("t").await.unwrap().schema().as_arrow().clone();
-        assert!(
-            schema
-                .fields()
-                .iter()
-                .all(|f| !f.name().contains("__stats__"))
-        );
-        assert_eq!(number(&ctx, "SELECT count(*) FROM t").await, 3.0);
-    }
-
-    /// The flat rows of the scan node alone, without the filter of DataFusion.
-    async fn scan_rows(ctx: &SessionContext, sql: &str) -> usize {
-        fn find(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPlan>> {
-            if plan.downcast_ref::<StreamingTableExec>().is_some() {
-                return Some(Arc::clone(plan));
-            }
-            plan.children().into_iter().find_map(find)
-        }
-        let plan = ctx
-            .sql(sql)
-            .await
-            .unwrap()
-            .create_physical_plan()
-            .await
-            .unwrap();
-        let scan = find(&plan).unwrap();
-        let batches = collect(scan, ctx.task_ctx()).await.unwrap();
-        batches.iter().map(|b| b.num_rows()).sum()
-    }
-
-    async fn stats_table(dir: &tempfile::TempDir) -> SessionContext {
-        let uri = write_rows_with(dir.path(), vec![row0(), row1(), row2()], true).await;
-        let ctx = session();
-        let sql = format!("CREATE EXTERNAL TABLE t STORED AS lance_nd LOCATION '{uri}'");
-        ctx.sql(&sql).await.unwrap();
-        ctx
-    }
-
-    #[tokio::test]
-    async fn stats_skip_rows() {
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = stats_table(&dir).await;
-        let sql = "SELECT temperature FROM t WHERE temperature > 50";
-        // Only row 2 has a temperature above 50. Row 1 has no temperature.
-        assert_eq!(scan_rows(&ctx, sql).await, 8);
-        assert_eq!(rows(&ctx, sql).await, 8);
-    }
-
-    #[tokio::test]
-    async fn stats_keep_the_whole_row() {
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = stats_table(&dir).await;
-        let sql = "SELECT temperature FROM t WHERE temperature < 5";
-        assert_eq!(scan_rows(&ctx, sql).await, 12);
-        assert_eq!(rows(&ctx, sql).await, 5);
-    }
-
-    #[tokio::test]
-    async fn stats_and_attribute_filters_combine() {
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = stats_table(&dir).await;
-        let sql = r#"SELECT temperature FROM t WHERE ".id" IN ('a', 'c') AND temperature > 50"#;
-        // The attribute part keeps rows 0 and 2. The stats part keeps row 2.
-        assert_eq!(scan_rows(&ctx, sql).await, 8);
-        assert_eq!(rows(&ctx, sql).await, 8);
-    }
-
-    #[tokio::test]
-    async fn table_without_stats_keeps_all_rows() {
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = table(&dir, "").await;
-        let sql = "SELECT temperature FROM t WHERE temperature > 50";
-        // 12 and 8 cells, and one cell for row 1, which has no temperature.
-        assert_eq!(scan_rows(&ctx, sql).await, 21);
-        assert_eq!(rows(&ctx, sql).await, 8);
-    }
-
-    #[tokio::test]
-    async fn mixed_or_skips_rows() {
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = stats_table(&dir).await;
-        let sql = r#"SELECT count(*) FROM t WHERE ".id" = 'b' OR temperature > 50"#;
-        // Row 1 (one cell) by its id, row 2 (8 cells) by its stats. Row 0 has neither.
-        assert_eq!(scan_rows(&ctx, sql).await, 9);
-        assert_eq!(number(&ctx, sql).await, 9.0);
-    }
-
-    #[tokio::test]
-    async fn not_over_an_attribute_is_exact() {
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = table(&dir, "").await;
-        let sql = r#"SELECT count(*) FROM t WHERE NOT (".id" = 'a')"#;
-        assert_eq!(scan_rows(&ctx, sql).await, 2);
-        assert_eq!(number(&ctx, sql).await, 2.0);
-    }
-
-    #[tokio::test]
-    async fn not_over_a_variable_uses_the_stats() {
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = stats_table(&dir).await;
-        let sql = "SELECT count(*) FROM t WHERE NOT (temperature > 50)";
-        // DataFusion pushes `temperature <= 50`: row 0 stays, row 1 has no temperature.
-        assert_eq!(scan_rows(&ctx, sql).await, 12);
-        assert_eq!(number(&ctx, sql).await, 12.0);
-    }
-
-    #[tokio::test]
-    async fn time_filter_uses_the_stats() {
-        let dir = tempfile::tempdir().unwrap();
-        let times = |values: Vec<i64>| {
-            NdArrowArray::try_new(
-                Arc::new(TimestampNanosecondArray::from(values)),
-                Dimensions::try_new([("time", 2)]).unwrap(),
-            )
-            .unwrap()
-        };
-        let second = 1_000_000_000;
-        let rows = vec![
-            row(vec![("time", times(vec![100 * second, 200 * second]))], "a"),
-            row(
-                vec![("time", times(vec![1000 * second, 2000 * second]))],
-                "b",
-            ),
-        ];
-        let uri = write_rows_with(dir.path(), rows, true).await;
-        let ctx = session();
-        let sql = format!("CREATE EXTERNAL TABLE t STORED AS lance_nd LOCATION '{uri}'");
-        ctx.sql(&sql).await.unwrap();
-        let sql = "SELECT count(*) FROM t WHERE time > TIMESTAMP '1970-01-01T00:08:20'";
-        assert_eq!(scan_rows(&ctx, sql).await, 2);
-        assert_eq!(number(&ctx, sql).await, 2.0);
-    }
-
-    #[tokio::test]
-    async fn like_between_and_cast_are_pushed() {
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = stats_table(&dir).await;
-        let cases = [
-            (r#"SELECT count(*) FROM t WHERE ".id" LIKE 'c%'"#, 1, 1.0),
-            (
-                "SELECT count(*) FROM t WHERE temperature BETWEEN 50 AND 200",
-                8,
-                8.0,
-            ),
-            (
-                r#"SELECT count(*) FROM t WHERE CAST(".id" AS VARCHAR) = 'a'"#,
-                1,
-                1.0,
-            ),
-        ];
-        for (sql, scanned, count) in cases {
-            assert_eq!(scan_rows(&ctx, sql).await, scanned, "{sql}");
-            assert_eq!(number(&ctx, sql).await, count, "{sql}");
-        }
-    }
-
-    async fn shard_table(location: &str, options: &str) -> SessionContext {
-        let ctx = session();
-        let sql =
-            format!("CREATE EXTERNAL TABLE t STORED AS lance_nd LOCATION '{location}' {options}");
-        ctx.sql(&sql).await.unwrap();
-        ctx
-    }
-
-    /// The first `StreamingTableExec` in `plan`.
-    fn scan_exec(plan: &Arc<dyn ExecutionPlan>) -> Option<&StreamingTableExec> {
-        if let Some(exec) = plan.downcast_ref::<StreamingTableExec>() {
-            return Some(exec);
-        }
-        plan.children().into_iter().find_map(scan_exec)
-    }
-
-    #[tokio::test]
     async fn shards_read_as_one_table() {
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = shard_table(&write_shards(dir.path()).await, "").await;
-        assert_eq!(number(&ctx, "SELECT count(*) FROM t").await, 3.0);
-        assert_eq!(
-            number(&ctx, "SELECT sum(temperature) FROM t").await,
-            66.0 + 828.0
-        );
-        let sql = r#"SELECT "__shard", count(*) FROM t GROUP BY 1 ORDER BY 1"#;
+        let dir = tempdir().unwrap();
+        let ctx = open(&write_shards(dir.path()).await, "'partitions' '3'").await;
+        let sql = r#"SELECT "__shard", count(".id") FROM t GROUP BY 1 ORDER BY 1"#;
+        // The partitions spread the fragments of all shards.
+        assert_eq!(scan_partitions(&ctx, sql).await.len(), 3);
         let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
-        let batch = &batches[0];
-        let shards: Vec<String> = (0..batch.num_rows())
-            .map(|i| batch.column(0).as_string::<i32>().value(i).to_string())
-            .collect();
-        assert_eq!(shards, ["a.lance", "b.lance"]);
-        let counts = batch
-            .column(1)
-            .as_primitive::<beacon_plugin_sdk::datafusion::arrow::datatypes::Int64Type>();
+        let shards: Vec<_> = batches[0].column(0).as_string::<i32>().iter().collect();
+        assert_eq!(shards, [Some("a.lance"), Some("b.lance")]);
+        let counts = batches[0].column(1).as_primitive::<Int64Type>();
         assert_eq!(counts.values().to_vec(), [2, 1]);
+        let sum = number(&ctx, "SELECT sum(temperature) FROM t").await;
+        assert_eq!(sum, 66.0 + 828.0);
+        // `pressure` is in a.lance only: row 0 (one cell, no pressure) and row 1 (3 cells).
+        // b.lance gets no filter: one cell.
+        let sql = "SELECT pressure FROM t WHERE pressure > 1";
+        check(&ctx, &[(sql, 1 + 3 + 1, 2)]).await;
     }
 
     #[tokio::test]
     async fn columns_of_one_shard_are_null_in_the_other() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
-        write_table(&path("a.lance"), vec![row0(), row1()], false).await;
+        let dir = tempdir().unwrap();
         let attributes = Attributes::new().with("id", "c").with("station", "s1");
-        write_table(
-            &path("b.lance"),
-            vec![row2().with_attributes(attributes)],
-            false,
-        )
-        .await;
-        let location = format!("{}/*.lance", dir.path().to_str().unwrap());
-        let ctx = shard_table(&location, "").await;
-        assert_eq!(
-            number(&ctx, r#"SELECT count(".station") FROM t"#).await,
-            1.0
-        );
-        assert_eq!(number(&ctx, "SELECT count(*) FROM t").await, 3.0);
+        let b = vec![row2().with_attributes(attributes)];
+        let location = write_pair(dir.path(), vec![row0(), row1()], b, false).await;
+        let ctx = open(&location, "").await;
+        let stations = number(&ctx, r#"SELECT count(".station") FROM t"#).await;
+        assert_eq!(stations, 1.0);
+        assert_eq!(number(&ctx, r#"SELECT count(".id") FROM t"#).await, 3.0);
     }
 
     #[tokio::test]
-    async fn filter_on_a_column_of_one_shard() {
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = shard_table(&write_shards(dir.path()).await, "").await;
-        // `pressure` is in a.lance only. Row 1 has the pressures 1, 2 and 3.
-        assert_eq!(
-            number(&ctx, "SELECT count(*) FROM t WHERE pressure > 1").await,
-            2.0
-        );
-        // a.lance: row 0 (one cell, no pressure) and row 1 (3 cells). b.lance gets no filter: one cell.
-        assert_eq!(
-            scan_rows(&ctx, "SELECT count(*) FROM t WHERE pressure > 1").await,
-            1 + 3 + 1
-        );
+    async fn shard_filter_selects_shards() {
+        let dir = tempdir().unwrap();
+        let ctx = open(&write_shards(dir.path()).await, "").await;
+        let count =
+            |filter: &str| format!(r#"SELECT count(".id") FROM t WHERE "__shard" {filter}"#);
+        let only_b = count("= 'b.lance'");
+        assert_eq!(scan_rows(&ctx, &only_b).await, 1);
+        assert_eq!(number(&ctx, &only_b).await, 1.0);
+        assert_eq!(number(&ctx, &count("LIKE 'a%'")).await, 2.0);
+        let both = count("IN ('a.lance', 'b.lance')");
+        assert_eq!(number(&ctx, &both).await, 3.0);
+        // A scan does not open a shard that the filter skips.
+        std::fs::remove_dir_all(dir.path().join("a.lance")).unwrap();
+        assert_eq!(number(&ctx, &only_b).await, 1.0);
+        let error = query_error(&ctx, r#"SELECT count(".id") FROM t"#).await;
+        assert!(error.contains("a.lance"), "{error}");
     }
 
     #[tokio::test]
-    async fn partitions_spread_fragments_of_all_shards() {
-        let dir = tempfile::tempdir().unwrap();
-        let location = write_shards(dir.path()).await;
-        let ctx = shard_table(&location, "OPTIONS ('partitions' '3')").await;
-        let sql = "SELECT count(*) FROM t";
-        let plan = ctx
-            .sql(sql)
-            .await
-            .unwrap()
-            .create_physical_plan()
-            .await
-            .unwrap();
-        assert_eq!(scan_exec(&plan).unwrap().partitions().len(), 3);
-        assert_eq!(number(&ctx, sql).await, 3.0);
-        assert_eq!(
-            number(&ctx, "SELECT sum(temperature) FROM t").await,
-            66.0 + 828.0
-        );
-    }
-
-    #[tokio::test]
-    async fn stray_match_is_an_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let location = write_shards(dir.path()).await;
-        std::fs::create_dir(dir.path().join("c.lance")).unwrap();
-        std::fs::write(dir.path().join("c.lance").join("notes.txt"), b"x").unwrap();
-        let sql = format!("CREATE EXTERNAL TABLE t STORED AS lance_nd LOCATION '{location}'");
-        let error = create(&sql).await;
-        assert!(error.contains("c.lance"), "{error}");
-    }
-
-    #[tokio::test]
-    async fn reserved_shard_name_is_an_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
-        write_table(&path("a.lance"), vec![row0()], false).await;
-        let values =
-            Arc::new(beacon_plugin_sdk::datafusion::arrow::array::Float64Array::from(vec![1.0]));
-        let shard =
-            NdArrowArray::try_new(values, Dimensions::try_new([("n", 1)]).unwrap()).unwrap();
-        write_table(
-            &path("b.lance"),
-            vec![row(vec![("__shard", shard)], "z")],
-            false,
-        )
-        .await;
-        let location = format!("{}/*.lance", dir.path().to_str().unwrap());
-        let sql = format!("CREATE EXTERNAL TABLE t STORED AS lance_nd LOCATION '{location}'");
-        let error = create(&sql).await;
+    async fn shard_name_is_reserved_in_a_sharded_table_only() {
+        let named = || vec![row(vec![("__shard", floats(&[1.0, 0.0], "n"))], "z")];
+        // In one location, `__shard` is an ordinary variable.
+        let dir = tempdir().unwrap();
+        let ctx = open(&write_rows(dir.path(), named()).await, "").await;
+        let sql = r#"SELECT count(*) FROM t WHERE "__shard" > 0.5"#;
+        assert_eq!(number(&ctx, sql).await, 1.0);
+        let dir = tempdir().unwrap();
+        let location = write_pair(dir.path(), vec![row0()], named(), false).await;
+        let error = create_error(&location, "").await;
         assert!(
             error.contains("__shard") && error.contains("reserved"),
             "{error}"
@@ -1116,302 +1251,127 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn one_location_has_no_shard_column() {
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = table(&dir, "").await;
-        let schema = ctx.table("t").await.unwrap().schema().as_arrow().clone();
-        assert!(schema.field_with_name("__shard").is_err());
-    }
-
-    #[tokio::test]
-    async fn shard_filter_selects_shards() {
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = shard_table(&write_shards(dir.path()).await, "").await;
-        let only_b = r#"SELECT count(*) FROM t WHERE "__shard" = 'b.lance'"#;
-        assert_eq!(scan_rows(&ctx, only_b).await, 1);
-        assert_eq!(number(&ctx, only_b).await, 1.0);
-        let like_a = r#"SELECT count(*) FROM t WHERE "__shard" LIKE 'a%'"#;
-        assert_eq!(number(&ctx, like_a).await, 2.0);
-        let both = r#"SELECT count(*) FROM t WHERE "__shard" IN ('a.lance', 'b.lance')"#;
-        assert_eq!(number(&ctx, both).await, 3.0);
-    }
-
-    #[tokio::test]
-    async fn shard_filter_skips_deleted_shard() {
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = shard_table(&write_shards(dir.path()).await, "").await;
-        std::fs::remove_dir_all(dir.path().join("a.lance")).unwrap();
-        let sql = r#"SELECT count(*) FROM t WHERE "__shard" = 'b.lance'"#;
-        assert_eq!(number(&ctx, sql).await, 1.0);
-    }
-
-    #[tokio::test]
-    async fn deleted_shard_names_itself() {
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = shard_table(&write_shards(dir.path()).await, "").await;
-        std::fs::remove_dir_all(dir.path().join("a.lance")).unwrap();
-        let error = ctx
-            .sql("SELECT count(*) FROM t")
-            .await
-            .unwrap()
-            .collect()
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("a.lance"), "{error}");
-    }
-
-    #[tokio::test]
-    async fn one_location_filters_a_variable_named_shard() {
-        let dir = tempfile::tempdir().unwrap();
-        let values = Arc::new(
-            beacon_plugin_sdk::datafusion::arrow::array::Float64Array::from(vec![1.0, 0.0]),
-        );
-        let shard =
-            NdArrowArray::try_new(values, Dimensions::try_new([("n", 2)]).unwrap()).unwrap();
-        let uri = write_rows(dir.path(), vec![row(vec![("__shard", shard)], "z")]).await;
-        let ctx = shard_table(&uri, "").await;
-        let sql = r#"SELECT count(*) FROM t WHERE "__shard" > 0.5"#;
-        assert_eq!(number(&ctx, sql).await, 1.0);
-    }
-
-    #[tokio::test]
     async fn read_error_names_the_shard() {
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = shard_table(
-            &write_shards(dir.path()).await,
-            "OPTIONS ('partitions' '1')",
-        )
-        .await;
+        let dir = tempdir().unwrap();
+        let ctx = open(&write_shards(dir.path()).await, "'partitions' '1'").await;
         // x and y have no common grid in row 0 of a.lance.
-        let error = ctx
-            .sql(r#"SELECT x, y FROM t WHERE "__shard" = 'a.lance'"#)
-            .await
-            .unwrap()
-            .collect()
-            .await
-            .unwrap_err()
-            .to_string();
+        let sql = r#"SELECT x, y FROM t WHERE "__shard" = 'a.lance'"#;
+        let error = query_error(&ctx, sql).await;
         assert!(error.contains("no common grid"), "{error}");
         assert!(error.contains("a.lance"), "{error}");
     }
 
-    /// Shards with stats and `temperature` as Float32 (a.lance, row 0) and as Float64 (b.lance: 100, 101).
-    async fn mixed_type_shards(dir: &tempfile::TempDir) -> String {
-        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
-        write_table(&path("a.lance"), vec![row0()], true).await;
-        let values = Arc::new(
-            beacon_plugin_sdk::datafusion::arrow::array::Float64Array::from(vec![100.0, 101.0]),
-        );
-        let temperature =
-            NdArrowArray::try_new(values, Dimensions::try_new([("x", 2)]).unwrap()).unwrap();
-        write_table(
-            &path("b.lance"),
-            vec![row(vec![("temperature", temperature)], "c")],
-            true,
-        )
-        .await;
-        format!("{}/*.lance", dir.path().to_str().unwrap())
-    }
-
     #[tokio::test]
-    async fn mixed_types_fail_without_widening() {
-        let dir = tempfile::tempdir().unwrap();
-        let location = mixed_type_shards(&dir).await;
-        let sql = format!("CREATE EXTERNAL TABLE t STORED AS lance_nd LOCATION '{location}'");
-        let error = create(&sql).await;
+    async fn float_shards_widen() {
+        // `temperature` is Float32 in a.lance (row 0) and Float64 in b.lance: 100 and 101.
+        let dir = tempdir().unwrap();
+        let b = vec![row(
+            vec![("temperature", floats(&[100.0, 101.0], "x"))],
+            "c",
+        )];
+        let location = write_pair(dir.path(), vec![row0()], b, true).await;
+        let error = create_error(&location, "").await;
         assert!(
             error.contains("widen_types") && error.contains("temperature"),
             "{error}"
         );
-    }
-
-    #[tokio::test]
-    async fn widened_shards_read_as_one_type() {
-        let dir = tempfile::tempdir().unwrap();
-        let location = mixed_type_shards(&dir).await;
-        let ctx = shard_table(&location, "OPTIONS ('widen_types' 'true')").await;
-        let schema = ctx.table("t").await.unwrap().schema().as_arrow().clone();
-        assert_eq!(field_type(&schema, "temperature"), DataType::Float64);
-        assert_eq!(
-            number(&ctx, "SELECT sum(temperature) FROM t").await,
-            66.0 + 201.0
-        );
-        // Lance gets a Float64 literal for the Float32 shard and for the Float64 shard.
-        let sql = "SELECT count(*) FROM t WHERE temperature > 10.5";
-        assert_eq!(number(&ctx, sql).await, 1.0 + 2.0);
-        let sql = "SELECT count(*) FROM t WHERE temperature > 100.5";
-        assert_eq!(number(&ctx, sql).await, 1.0);
-        assert_eq!(scan_rows(&ctx, sql).await, 2);
-    }
-
-    /// Shards with `temperature` as Float32 (a.lance, row 0) and as text (b.lance), and `x` in both.
-    async fn conflict_shards(dir: &tempfile::TempDir) -> String {
-        use beacon_plugin_sdk::datafusion::arrow::array::{Float64Array, StringArray};
-        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
-        write_table(&path("a.lance"), vec![row0()], true).await;
-        let dims = || Dimensions::try_new([("x", 2)]).unwrap();
-        let text =
-            NdArrowArray::try_new(Arc::new(StringArray::from(vec!["7", "warm"])), dims()).unwrap();
-        let x =
-            NdArrowArray::try_new(Arc::new(Float64Array::from(vec![1.0, 2.0])), dims()).unwrap();
-        write_table(
-            &path("b.lance"),
-            vec![row(vec![("temperature", text), ("x", x)], "c")],
-            true,
-        )
-        .await;
-        format!("{}/*.lance", dir.path().to_str().unwrap())
-    }
-
-    #[tokio::test]
-    async fn take_first_casts_the_other_type() {
-        let dir = tempfile::tempdir().unwrap();
-        let location = conflict_shards(&dir).await;
-        let sql = format!("CREATE EXTERNAL TABLE t STORED AS lance_nd LOCATION '{location}'");
-        let error = create(&sql).await;
-        assert!(error.contains("type_widening_on_conflict"), "{error}");
-        for value in ["take_first", "keep_first"] {
-            let options = format!("OPTIONS ('type_widening_on_conflict' '{value}')");
-            let ctx = shard_table(&location, &options).await;
-            let schema = ctx.table("t").await.unwrap().schema().as_arrow().clone();
-            assert_eq!(field_type(&schema, "temperature"), DataType::Float32);
-            // b.lance has the text values `7` and `warm`: 7 and null.
-            assert_eq!(
-                number(&ctx, "SELECT sum(temperature) FROM t").await,
-                66.0 + 7.0
-            );
-            let sql =
-                r#"SELECT count(*) FROM t WHERE "__shard" = 'b.lance' AND temperature IS NULL"#;
-            assert_eq!(number(&ctx, sql).await, 1.0);
-            // b.lance gets no Lance filter on temperature. Beacon filters its cast values.
-            let sql = "SELECT count(*) FROM t WHERE temperature > 5";
-            assert_eq!(number(&ctx, sql).await, 6.0 + 1.0);
-            assert_eq!(scan_rows(&ctx, sql).await, 12 + 2);
+        for options in [
+            "'widen_types' 'true'",
+            "'type_widening_on_conflict' 'take_first'",
+        ] {
+            let ctx = open(&location, options).await;
+            assert_eq!(column_type(&ctx, "temperature").await, DataType::Float64);
+            let sum = number(&ctx, "SELECT sum(temperature) FROM t").await;
+            assert_eq!(sum, 66.0 + 201.0, "{options}");
+            // Lance gets a Float64 literal for the Float32 shard and for the Float64 shard.
+            let cases = [
+                (
+                    "SELECT temperature FROM t WHERE temperature > 10.5",
+                    12 + 2,
+                    1 + 2,
+                ),
+                ("SELECT temperature FROM t WHERE temperature > 100.5", 2, 1),
+            ];
+            check(&ctx, &cases).await;
         }
     }
 
     #[tokio::test]
-    async fn take_first_widens_float_types() {
-        let dir = tempfile::tempdir().unwrap();
-        let location = mixed_type_shards(&dir).await;
-        let options = "OPTIONS ('type_widening_on_conflict' 'take_first')";
-        let ctx = shard_table(&location, options).await;
-        let schema = ctx.table("t").await.unwrap().schema().as_arrow().clone();
-        assert_eq!(field_type(&schema, "temperature"), DataType::Float64);
-        assert_eq!(
-            number(&ctx, "SELECT sum(temperature) FROM t").await,
-            66.0 + 201.0
-        );
+    async fn take_first_casts_the_other_type() {
+        // `temperature` is Float32 in a.lance (row 0) and text in b.lance. `x` is in both.
+        let dir = tempdir().unwrap();
+        let text = array(Arc::new(StringArray::from(vec!["7", "warm"])), &[("x", 2)]);
+        let b = vec![row(
+            vec![("temperature", text), ("x", floats(&[1.0, 2.0], "x"))],
+            "c",
+        )];
+        let location = write_pair(dir.path(), vec![row0()], b, true).await;
+        let error = create_error(&location, "").await;
+        assert!(error.contains("type_widening_on_conflict"), "{error}");
+        for value in ["take_first", "keep_first"] {
+            let options = format!("'type_widening_on_conflict' '{value}'");
+            let ctx = open(&location, &options).await;
+            assert_eq!(column_type(&ctx, "temperature").await, DataType::Float32);
+            // b.lance has the text values `7` and `warm`: 7 and null.
+            let sum = number(&ctx, "SELECT sum(temperature) FROM t").await;
+            assert_eq!(sum, 66.0 + 7.0);
+            let sql =
+                r#"SELECT count(*) FROM t WHERE "__shard" = 'b.lance' AND temperature IS NULL"#;
+            assert_eq!(number(&ctx, sql).await, 1.0);
+            // b.lance gets no Lance filter on temperature. Beacon filters its cast values.
+            let sql = "SELECT temperature FROM t WHERE temperature > 5";
+            check(&ctx, &[(sql, 12 + 2, 6 + 1)]).await;
+        }
     }
 
     #[tokio::test]
     async fn take_first_reads_a_type_with_no_cast_as_null() {
-        use beacon_plugin_sdk::datafusion::arrow::array::{BooleanArray, Float64Array};
-        let dir = tempfile::tempdir().unwrap();
-        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
-        let dims = || Dimensions::try_new([("x", 2)]).unwrap();
-        let nd = |values: Arc<dyn Array>| NdArrowArray::try_new(values, dims()).unwrap();
-        let flag = nd(Arc::new(BooleanArray::from(vec![true, false])));
-        let x = || nd(Arc::new(Float64Array::from(vec![1.0, 2.0])));
-        let time = nd(Arc::new(TimestampNanosecondArray::from(vec![1, 2])));
-        write_table(
-            &path("a.lance"),
-            vec![row(vec![("flag", flag), ("x", x())], "a")],
-            false,
-        )
-        .await;
-        write_table(
-            &path("b.lance"),
-            vec![row(vec![("flag", time), ("x", x())], "b")],
-            false,
-        )
-        .await;
-        let location = format!("{}/*.lance", dir.path().to_str().unwrap());
-        let options = "OPTIONS ('type_widening_on_conflict' 'take_first')";
-        let ctx = shard_table(&location, options).await;
-        let schema = ctx.table("t").await.unwrap().schema().as_arrow().clone();
-        assert_eq!(field_type(&schema, "flag"), DataType::Boolean);
+        let dir = tempdir().unwrap();
+        let flag = array(Arc::new(BooleanArray::from(vec![true, false])), &[("x", 2)]);
+        let time = array(
+            Arc::new(TimestampNanosecondArray::from(vec![1, 2])),
+            &[("x", 2)],
+        );
+        let x = || floats(&[1.0, 2.0], "x");
+        let a = vec![row(vec![("flag", flag), ("x", x())], "a")];
+        let b = vec![row(vec![("flag", time), ("x", x())], "b")];
+        let location = write_pair(dir.path(), a, b, false).await;
+        let ctx = open(&location, "'type_widening_on_conflict' 'take_first'").await;
+        assert_eq!(column_type(&ctx, "flag").await, DataType::Boolean);
         assert_eq!(number(&ctx, "SELECT count(flag) FROM t").await, 2.0);
-        assert_eq!(
-            number(&ctx, "SELECT count(x) FROM t WHERE flag IS NULL").await,
-            2.0
-        );
-    }
-
-    #[tokio::test]
-    async fn on_conflict_must_be_fail_or_take_first() {
-        let dir = tempfile::tempdir().unwrap();
-        let location = write_shards(dir.path()).await;
-        let sql = format!(
-            "CREATE EXTERNAL TABLE t STORED AS lance_nd LOCATION '{location}' OPTIONS ('type_widening_on_conflict' 'numpy')"
-        );
-        let error = create(&sql).await;
-        assert!(error.contains("must be fail or take_first"), "{error}");
-    }
-
-    #[tokio::test]
-    async fn widen_types_must_be_true_or_false() {
-        let dir = tempfile::tempdir().unwrap();
-        let location = write_shards(dir.path()).await;
-        let sql = format!(
-            "CREATE EXTERNAL TABLE t STORED AS lance_nd LOCATION '{location}' OPTIONS ('widen_types' 'yes')"
-        );
-        let error = create(&sql).await;
-        assert!(
-            error.contains("widen_types must be true or false"),
-            "{error}"
-        );
+        let sql = "SELECT count(x) FROM t WHERE flag IS NULL";
+        assert_eq!(number(&ctx, sql).await, 2.0);
     }
 
     #[tokio::test]
     async fn widened_timestamps_filter_both_shards() {
-        use beacon_plugin_sdk::datafusion::arrow::array::TimestampSecondArray;
-        let dir = tempfile::tempdir().unwrap();
-        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
-        let dims = || Dimensions::try_new([("time", 2)]).unwrap();
-        let seconds =
-            NdArrowArray::try_new(Arc::new(TimestampSecondArray::from(vec![100, 200])), dims())
-                .unwrap();
+        let dir = tempdir().unwrap();
         let second = 1_000_000_000;
-        let nanos = NdArrowArray::try_new(
-            Arc::new(TimestampNanosecondArray::from(vec![
-                1000 * second,
-                2000 * second,
-            ])),
-            dims(),
-        )
-        .unwrap();
-        write_table(
-            &path("a.lance"),
-            vec![row(vec![("time", seconds)], "a")],
-            true,
-        )
-        .await;
-        write_table(
-            &path("b.lance"),
-            vec![row(vec![("time", nanos)], "b")],
-            true,
-        )
-        .await;
-        let location = format!("{}/*.lance", dir.path().to_str().unwrap());
-        let ctx = shard_table(&location, "OPTIONS ('widen_types' 'true')").await;
-        let schema = ctx.table("t").await.unwrap().schema().as_arrow().clone();
-        assert!(
-            matches!(
-                field_type(&schema, "time"),
-                DataType::Timestamp(
-                    beacon_plugin_sdk::datafusion::arrow::datatypes::TimeUnit::Nanosecond,
-                    None
-                )
+        let seconds = Arc::new(TimestampSecondArray::from(vec![100, 200]));
+        let nanos = Arc::new(TimestampNanosecondArray::from(vec![
+            1000 * second,
+            2000 * second,
+        ]));
+        let a = vec![row(vec![("time", array(seconds, &[("time", 2)]))], "a")];
+        let b = vec![row(vec![("time", array(nanos, &[("time", 2)]))], "b")];
+        let location = write_pair(dir.path(), a, b, true).await;
+        let ctx = open(&location, "'widen_types' 'true'").await;
+        let nanosecond = DataType::Timestamp(TimeUnit::Nanosecond, None);
+        assert_eq!(column_type(&ctx, "time").await, nanosecond);
+        let cases = [
+            // a.lance: 200 s matches. b.lance: both values match.
+            (
+                "SELECT time FROM t WHERE time > TIMESTAMP '1970-01-01T00:02:30'",
+                4,
+                3,
             ),
-            "{schema:?}"
-        );
-        let sql = "SELECT count(*) FROM t WHERE time > TIMESTAMP '1970-01-01T00:02:30'";
-        // a.lance: 200 s matches. b.lance: both values match.
-        assert_eq!(number(&ctx, sql).await, 3.0);
-        let sql = "SELECT count(*) FROM t WHERE time > TIMESTAMP '1970-01-01T00:08:20'";
-        assert_eq!(number(&ctx, sql).await, 2.0);
-        assert_eq!(scan_rows(&ctx, sql).await, 2);
+            // The stats skip the row of a.lance.
+            (
+                "SELECT time FROM t WHERE time > TIMESTAMP '1970-01-01T00:08:20'",
+                2,
+                2,
+            ),
+        ];
+        check(&ctx, &cases).await;
     }
 }
