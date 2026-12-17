@@ -35,13 +35,14 @@ use lance::table::format::Fragment;
 
 use crate::external;
 use crate::filter::to_lance;
-use crate::fragments::{Summaries, kept};
+use crate::fragments::{Summaries, and_parts, kept, pruned};
 use crate::location::lance_uri;
 use crate::schema::{
     Column, ON_CONFLICT, SHARD_COLUMN, WIDEN_TYPES, conflict_columns, merge_schemas, table_schema,
 };
 use crate::shard::{expand, has_wildcard};
-use crate::stream::{LanceNdPartition, ScanOptions, ShardPart};
+use crate::statistics::Statistics;
+use crate::stream::{LanceNdPartition, RowSelection, ScanOptions, ShardPart};
 
 /// The most shards that a CREATE or a scan opens at the same time.
 const OPEN_AT_ONCE: usize = 16;
@@ -64,6 +65,9 @@ const BATCH_ROWS: &str = "batch_rows";
 /// The option key to skip a row whose selected variables have no common grid.
 const SKIP_UNBROADCASTABLE: &str = "skip_unbroadcastable";
 
+/// The option key for the columns of the statistics table of each shard.
+const STATISTICS_COLUMNS: &str = "statistics_columns";
+
 /// The table options of one `CREATE EXTERNAL TABLE`.
 struct Options {
     partitions: Option<usize>,
@@ -72,6 +76,8 @@ struct Options {
     scan: ScanOptions,
     widen_types: bool,
     take_first: bool,
+    /// The names of the table columns in the statistics table, in option order.
+    statistics: Vec<String>,
 }
 
 /// Reads and checks the table options of `cmd`.
@@ -90,6 +96,7 @@ fn read_options(cmd: &CreateExternalTable) -> Result<Options> {
         scan,
         widen_types: bool_option(cmd, WIDEN_TYPES)?,
         take_first: take_first_option(cmd)?,
+        statistics: list_option(cmd, STATISTICS_COLUMNS),
     })
 }
 
@@ -104,6 +111,21 @@ fn take_first_option(cmd: &CreateExternalTable) -> Result<bool> {
         "take_first" | "keep_first" => Ok(true),
         _ => plan_err!("lance_nd: {ON_CONFLICT} must be fail or take_first, not `{text}`"),
     }
+}
+
+/// The names in the table option `key`, a list with `,` between the names.
+fn list_option(cmd: &CreateExternalTable, key: &str) -> Vec<String> {
+    let Some(text) = table_option(cmd, key) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for name in text.split(',') {
+        let name = name.trim();
+        if !name.is_empty() && !names.iter().any(|n| n == name) {
+            names.push(name.to_string());
+        }
+    }
+    names
 }
 
 /// The `true` or `false` value of the table option `key`. The default is `false`.
@@ -198,7 +220,7 @@ fn check_shard_column_is_free(schemas: &[(String, SchemaRef, Vec<Column>)]) -> R
 }
 
 /// The option keys of the plugin. Each other key goes to Lance as a storage option.
-const PLUGIN_OPTIONS: [&str; 7] = [
+const PLUGIN_OPTIONS: [&str; 8] = [
     PARTITIONS,
     WIDEN_TYPES,
     ON_CONFLICT,
@@ -206,6 +228,7 @@ const PLUGIN_OPTIONS: [&str; 7] = [
     READ_AHEAD,
     BATCH_ROWS,
     SKIP_UNBROADCASTABLE,
+    STATISTICS_COLUMNS,
 ];
 
 /// Makes the table of each `CREATE EXTERNAL TABLE ... STORED AS lance_nd`.
@@ -251,9 +274,12 @@ impl TableProviderFactory for LanceNdFactory {
             columns.push(Column::Shard);
         }
 
+        let statistics = statistics_columns(&options.statistics, &fields, &columns)?;
+        check_statistics_stats(&statistics, &datasets)?;
         let mut shards = Vec::new();
         let parts = found.into_iter().zip(schemas).zip(conflicts).zip(datasets);
         for ((((name, uri), (_, _, columns)), conflicts), dataset) in parts {
+            let statistics = Statistics::new(&dataset, &statistics).map(Arc::new);
             shards.push(Shard {
                 name,
                 uri,
@@ -262,8 +288,10 @@ impl TableProviderFactory for LanceNdFactory {
                 conflicts,
                 dataset: Arc::new(Mutex::new(Arc::new(dataset))),
                 summaries: Arc::default(),
+                statistics,
             });
         }
+        load_statistics(&shards).await?;
         Ok(Arc::new(LanceNdTable {
             location,
             shards,
@@ -292,6 +320,9 @@ pub struct Shard {
     pub dataset: Arc<Mutex<Arc<Dataset>>>,
     /// The bounds of the stats columns of each fragment that a scan read.
     pub summaries: Arc<Summaries>,
+    /// The statistics table of the shard. `None` without the option, or when the shard stores
+    /// none of its columns.
+    pub statistics: Option<Arc<Statistics>>,
 }
 
 impl Shard {
@@ -309,6 +340,80 @@ impl Shard {
         *self.dataset.lock().expect("no panic with the lock") = Arc::clone(&dataset);
         Ok(dataset)
     }
+}
+
+/// The columns of the table that `names` name, for the statistics tables. A variable gives its
+/// stats, and an attribute must have a scalar type.
+fn statistics_columns(
+    names: &[String],
+    fields: &[Field],
+    columns: &[Column],
+) -> Result<Vec<Column>> {
+    let mut found = Vec::new();
+    for name in names {
+        let Some(index) = fields.iter().position(|field| field.name() == name) else {
+            return plan_err!(
+                "lance_nd: {STATISTICS_COLUMNS} names `{name}`, which is not a column of the table"
+            );
+        };
+        let column = &columns[index];
+        match column {
+            Column::Variable(_) => {}
+            Column::Attribute(_) | Column::VariableAttribute { .. } => {
+                if fields[index].data_type().is_nested() {
+                    return plan_err!(
+                        "lance_nd: {STATISTICS_COLUMNS} names `{name}`, an attribute of type {}; only an attribute with a scalar type can be in the statistics",
+                        fields[index].data_type()
+                    );
+                }
+            }
+            Column::Shard | Column::Absent => {
+                return plan_err!("lance_nd: {STATISTICS_COLUMNS} cannot name `{name}`");
+            }
+        }
+        found.push(column.clone());
+    }
+    Ok(found)
+}
+
+/// Fails when a variable of `columns` has no stats column in any of `datasets`. The statistics
+/// table takes the bounds of a variable from its stats.
+fn check_statistics_stats(columns: &[Column], datasets: &[Dataset]) -> Result<()> {
+    for column in columns {
+        let Column::Variable(name) = column else {
+            continue;
+        };
+        let stats = lance_nd::stats_column(name);
+        if !datasets.iter().any(|dataset| has_column(dataset, &stats)) {
+            return plan_err!(
+                "lance_nd: {STATISTICS_COLUMNS} names the variable `{name}`, but the table has no stats for it. Write the table with stats, or remove `{name}` from the option"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Reads the statistics table of each of `shards`, at most `OPEN_AT_ONCE` at the same time.
+/// The read opens each data file, so Lance also keeps the metadata of each file in its cache.
+async fn load_statistics(shards: &[Shard]) -> Result<()> {
+    for group in shards.chunks(OPEN_AT_ONCE) {
+        let mut tasks = Vec::new();
+        for shard in group {
+            let Some(statistics) = shard.statistics.clone() else {
+                continue;
+            };
+            let dataset = Arc::clone(&shard.dataset.lock().expect("no panic with the lock"));
+            let name = shard.name.clone();
+            tasks.push(tokio::spawn(async move {
+                let loaded = statistics.load(&dataset).await;
+                loaded.map_err(|error| error.context(format!("statistics of shard {name}")))
+            }));
+        }
+        for task in tasks {
+            task.await.map_err(external)??;
+        }
+    }
+    Ok(())
 }
 
 /// The latest version of each of `shards`, at most `OPEN_AT_ONCE` at the same time.
@@ -425,42 +530,78 @@ fn shard_part(
         fragments: Vec::new(),
         present: present_filter(shard, dataset, filters),
         filter: lance_filter(shard, filters),
+        rows: None,
         read,
         columns,
     }
 }
 
-/// The fragments that the scan reads, each with the index of its shard. A fragment whose
-/// stats bounds cannot match the filter of its shard gets no scan.
+/// The fragments that the scan reads, each with the index of its shard. A shard with a
+/// statistics table that covers a part of its filter reads only the rows that the table
+/// selects. In another shard, a fragment whose stats bounds cannot match the filter gets no scan.
 async fn kept_fragments(
     shards: &[&Shard],
     datasets: &[Arc<Dataset>],
-    parts: &[ShardPart],
+    parts: &mut [ShardPart],
 ) -> Result<Vec<(usize, Fragment)>> {
-    let mut checks = Vec::new();
-    for ((shard, dataset), part) in shards.iter().zip(datasets).zip(parts) {
-        checks.push(kept(
-            dataset,
-            &shard.summaries,
-            part.filter.as_ref(),
-            part.present.as_ref(),
-        ));
+    let mut found = Vec::new();
+    {
+        let mut checks = Vec::new();
+        for ((shard, dataset), part) in shards.iter().zip(datasets).zip(parts.iter()) {
+            checks.push(shard_fragments(shard, dataset, part));
+        }
+        let mut checks = checks.into_iter();
+        loop {
+            let group: Vec<_> = checks.by_ref().take(OPEN_AT_ONCE).collect();
+            if group.is_empty() {
+                break;
+            }
+            found.extend(try_join_all(group).await?);
+        }
     }
     let mut items = Vec::new();
-    let mut index = 0;
-    let mut checks = checks.into_iter();
-    loop {
-        let group: Vec<_> = checks.by_ref().take(OPEN_AT_ONCE).collect();
-        if group.is_empty() {
-            return Ok(items);
-        }
-        for fragments in try_join_all(group).await? {
-            for fragment in fragments {
-                items.push((index, fragment));
-            }
-            index += 1;
+    for (index, (fragments, rows)) in found.into_iter().enumerate() {
+        parts[index].rows = rows;
+        for fragment in fragments {
+            items.push((index, fragment));
         }
     }
+    Ok(items)
+}
+
+/// The fragments of one shard that the scan reads, and the rows of each fragment when the
+/// statistics table of the shard selects them.
+async fn shard_fragments(
+    shard: &Shard,
+    dataset: &Dataset,
+    part: &ShardPart,
+) -> Result<(Vec<Fragment>, Option<RowSelection>)> {
+    if let Some(statistics) = &shard.statistics {
+        let parts = statistics_parts(dataset, part)?;
+        if let Some(selection) = statistics.select(dataset, &parts).await? {
+            let mut fragments = Vec::new();
+            let mut rows = HashMap::new();
+            for (fragment, addresses) in selection {
+                rows.insert(fragment.id, addresses);
+                fragments.push(fragment);
+            }
+            return Ok((fragments, Some(Arc::new(rows))));
+        }
+    }
+    let filter = part.filter.as_ref();
+    let fragments = kept(dataset, &shard.summaries, filter, part.present.as_ref()).await?;
+    Ok((fragments, None))
+}
+
+/// The parts of the filters of `part` that a statistics table can evaluate: the present
+/// filter, the stats form of the filter, and the filter itself for the attributes.
+fn statistics_parts(dataset: &Dataset, part: &ShardPart) -> Result<Vec<Expr>> {
+    let mut parts = and_parts(part.present.as_ref());
+    if let Some(filter) = &part.filter {
+        parts.extend(and_parts(pruned(dataset, filter)?.as_ref()));
+        parts.extend(and_parts(Some(filter)));
+    }
+    Ok(parts)
 }
 
 /// The shard parts of one partition, from its fragments in `group`.
@@ -578,7 +719,7 @@ impl TableProvider for LanceNdTable {
         for (shard, dataset) in shards.iter().zip(&datasets) {
             parts.push(shard_part(shard, dataset, &columns, filters));
         }
-        let items = kept_fragments(&shards, &datasets, &parts).await?;
+        let items = kept_fragments(&shards, &datasets, &mut parts).await?;
 
         let count = match self.partitions {
             Some(count) => count,
@@ -1373,5 +1514,114 @@ mod tests {
             ),
         ];
         check(&ctx, &cases).await;
+    }
+
+    /// Writes `rows` with stats in one commit, so they share one fragment. Returns the URI.
+    async fn write_one_commit(dir: &TempDir, rows: Vec<nd_arrow_array::NdRecordBatch>) -> String {
+        let uri = dir.path().join("one.lance").to_str().unwrap().to_string();
+        let options = lance_nd::WriteOptions {
+            stats: true,
+            ..lance_nd::WriteOptions::default()
+        };
+        let rows: Vec<_> = rows.into_iter().map(Ok).collect();
+        Box::pin(lance_nd::write(&uri, stream::iter(rows), &options))
+            .await
+            .unwrap();
+        uri
+    }
+
+    /// The options of a table with a statistics table and one scan partition.
+    const WITH_STATISTICS: &str =
+        "'partitions' '1', 'statistics_columns' 'temperature, .id, temperature.units'";
+
+    #[tokio::test]
+    async fn statistics_select_rows() {
+        let dir = tempdir().unwrap();
+        let uri = write_one_commit(&dir, vec![row0(), row1(), row2()]).await;
+        let plain = open(&uri, "'partitions' '1'").await;
+        let ctx = open(&uri, WITH_STATISTICS).await;
+        let cases = [
+            // Only row 2 has a temperature above 50. Row 1 has no temperature.
+            ("SELECT temperature FROM t WHERE temperature > 50", 8, 8),
+            // The scan reads row 0 whole.
+            ("SELECT temperature FROM t WHERE temperature < 5", 12, 5),
+            (
+                r#"SELECT temperature FROM t WHERE ".id" IN ('a', 'c') AND temperature > 50"#,
+                8,
+                8,
+            ),
+            (
+                r#"SELECT temperature FROM t WHERE "temperature.units" = 'K'"#,
+                12,
+                12,
+            ),
+            (r#"SELECT pressure FROM t WHERE ".id" = 'b'"#, 3, 3),
+            // A query of attributes only takes the global attributes.
+            (r#"SELECT ".id" FROM t WHERE ".id" = 'a'"#, 1, 1),
+        ];
+        check(&ctx, &cases).await;
+        for (sql, _, result) in cases {
+            assert_eq!(rows(&plain, sql).await, result, "{sql}");
+        }
+        // The statistics table selects one row of the fragment.
+        let sql = r#"SELECT temperature FROM t WHERE ".id" = 'c'"#;
+        let partitions = scan_partitions(&ctx, sql).await;
+        assert_eq!(partitions.len(), 1, "{partitions:?}");
+        assert_eq!(selected_rows(&partitions[0]), 1, "{partitions:?}");
+    }
+
+    /// The number of rows that the statistics table selects in the debug text of a partition.
+    fn selected_rows(partition: &str) -> usize {
+        let start = partition.rfind("Some([").expect("selected rows") + "Some([".len();
+        let end = start + partition[start..].find(']').unwrap();
+        partition[start..end]
+            .split(',')
+            .filter(|s| !s.trim().is_empty())
+            .count()
+    }
+
+    #[tokio::test]
+    async fn statistics_without_a_covered_filter_scan() {
+        let dir = tempdir().unwrap();
+        let uri = write_one_commit(&dir, vec![row0(), row1(), row2()]).await;
+        let ctx = open(&uri, WITH_STATISTICS).await;
+        // `pressure` is not in the statistics, so the scan uses the stats of Lance.
+        let sql = "SELECT pressure FROM t WHERE pressure > 2";
+        let partitions = scan_partitions(&ctx, sql).await;
+        assert!(partitions[0].contains("None)"), "{partitions:?}");
+        assert_eq!(rows(&ctx, sql).await, 1);
+        assert_eq!(rows(&ctx, r#"SELECT ".id" FROM t"#).await, 3);
+    }
+
+    #[tokio::test]
+    async fn statistics_read_new_fragments() {
+        let dir = tempdir().unwrap();
+        let uri = write_one_commit(&dir, vec![row0(), row1()]).await;
+        let ctx = open(&uri, WITH_STATISTICS).await;
+        let sql = r#"SELECT temperature FROM t WHERE ".id" = 'c'"#;
+        assert_eq!(rows(&ctx, sql).await, 0);
+        append(&uri, row2(), true).await;
+        assert_eq!(rows(&ctx, sql).await, 8);
+        let partitions = scan_partitions(&ctx, sql).await;
+        assert_eq!(selected_rows(&partitions[0]), 1, "{partitions:?}");
+    }
+
+    #[tokio::test]
+    async fn statistics_columns_must_be_columns() {
+        let dir = tempdir().unwrap();
+        let uri = write_fixture(dir.path()).await;
+        let error = create_error(&uri, "'statistics_columns' 'temperature, nothing'").await;
+        assert!(
+            error.contains("`nothing`, which is not a column"),
+            "{error}"
+        );
+        // The fixture has no stats.
+        let error = create_error(&uri, "'statistics_columns' 'temperature'").await;
+        assert!(error.contains("no stats for it"), "{error}");
+        let ctx = open(&uri, "'statistics_columns' '.id'").await;
+        assert_eq!(
+            rows(&ctx, r#"SELECT ".id" FROM t WHERE ".id" = 'a'"#).await,
+            1
+        );
     }
 }

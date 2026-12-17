@@ -13,7 +13,7 @@ crate-type = ["cdylib"]
 beacon-plugin-sdk = { git = "https://github.com/maris-development/beacon", tag = "v2.1.0" }
 # The Lance pin must match the Lance pin of Beacon.
 lance = { version = "=15.0.0", default-features = false, features = ["aws", "azure", "gcp"] }
-lance-nd = "0.5.1"
+lance-nd = "0.6.0"
 nd-arrow-array = { version = "0.6", default-features = false, features = ["arrow-59"] }
 async-trait = "0.1"
 futures = "0.3"

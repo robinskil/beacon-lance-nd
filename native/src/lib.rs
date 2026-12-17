@@ -8,6 +8,7 @@ mod fragments;
 mod location;
 mod schema;
 mod shard;
+mod statistics;
 mod stream;
 mod table;
 

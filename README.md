@@ -39,7 +39,7 @@ An absolute path is also a path in the datasets store. Do not use the full path 
 
 Lance reads the datasets store itself, not through Beacon. For an S3 datasets store, Lance gets the credentials from `OPTIONS` or from the environment, not from Beacon.
 
-Each `OPTIONS` key, except `partitions`, `widen_types`, `type_widening_on_conflict`, `metadata_cache_mb`, `read_ahead`, `batch_rows` and `skip_unbroadcastable`, goes to Lance as a storage option.
+Each `OPTIONS` key, except `partitions`, `widen_types`, `type_widening_on_conflict`, `metadata_cache_mb`, `read_ahead`, `batch_rows`, `skip_unbroadcastable` and `statistics_columns`, goes to Lance as a storage option.
 If a key is not in `OPTIONS`, Lance reads it from the environment variables of the Beacon server: `AWS_*`, `AZURE_*` and `GOOGLE_*`.
 Use environment variables for secrets. Then the keys are not in the SQL text.
 
@@ -272,6 +272,29 @@ Each later query skips a fragment whose range does not match the filter, and Lan
 This helps most when each fragment holds a narrow range, for example rows written in time order.
 `DROP TABLE` frees this memory.
 
+### Statistics table
+
+The option `statistics_columns` gives a list of table columns, with `,` between the names.
+`CREATE` then reads a statistics table for each shard and keeps it in memory.
+The statistics table has one row for each lance-nd row: its row address, and the value of each listed column.
+
+- A variable gives the minimum and the maximum of each lance-nd row. The table must have stats.
+- An attribute gives its value. The attribute must have a scalar type, for example a string, a number or a time.
+
+A query evaluates the parts of its filter that the listed columns cover on the statistics table.
+Lance then reads only the lance-nd rows that can match, by row address, and opens only the fragments of those rows.
+A query whose filter has no covered part reads the table as without the option.
+
+```sql
+CREATE EXTERNAL TABLE obs STORED AS lance_nd LOCATION 'obs/part_*.lance'
+OPTIONS ('statistics_columns' 'TIME, LATITUDE, LONGITUDE, .platformCode');
+```
+
+- `CREATE` reads the listed columns of all lance-nd rows, so `CREATE` takes longer. A later query reads only the rows of a new or changed fragment.
+- The read opens each data file, so Lance keeps the metadata of each file in its cache, up to `metadata_cache_mb`.
+- The memory grows with the number of lance-nd rows and the number of listed columns. `DROP TABLE` frees it.
+- A name that is not a column, an attribute that is not scalar, or a variable with no stats in any shard makes `CREATE` fail.
+
 Beacon applies all filters again on the flat rows, so the result is always correct.
 
 ### Options
@@ -284,6 +307,7 @@ Beacon applies all filters again on the flat rows, so the result is always corre
 | `metadata_cache_mb` | `64` | The Lance metadata cache of the table, in MiB, from 0 to 1048576. All shards and all queries share it, so a second query starts faster. `DROP TABLE` frees it. A larger cache uses more memory. |
 | `read_ahead` | `1` | The Lance batches that each partition decodes ahead of the query, from 1 to 16. A higher value can make a scan faster on slow storage, for example S3, or with few partitions. Each step uses more memory. |
 | `batch_rows` | `64` | The most rows in one Lance batch, from 1 to 1024. A batch also holds at most approximately 8 MiB, so a larger row is a batch of its own. Lance reads the rows of one batch together, which makes a scan of many small rows faster, most of all on S3. |
+| `statistics_columns` | none | The variables and the scalar attributes of the statistics table, with `,` between the names. See [Statistics table](#statistics-table). |
 | `skip_unbroadcastable` | `false` | `true` or `false`. With `true`, a scan skips each lance-nd row whose selected variables have no common grid, with no message. With `false`, such a row is an error. The Beacon `atlas` format has the same option. |
 
 Memory of a scan: Lance decodes the selected columns of `read_ahead` batches in each partition at the same time. So the memory grows with the number of partitions, the number of selected columns, `read_ahead`, `batch_rows` and the size of one row. To use less memory, select fewer columns, set fewer `partitions`, or write the table with smaller chunks.

@@ -15,8 +15,10 @@ use beacon_plugin_sdk::datafusion::physical_plan::streaming::PartitionStream;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt, stream};
 use lance::Dataset;
+use lance::dataset::{ProjectionRequest, TakeBuilder};
 use lance::datatypes::Field as LanceField;
 use lance::table::format::Fragment;
+use lance_nd::RowDecoder;
 use nd_arrow_array::NdRecordBatch;
 use nd_arrow_array::extension::{ATTRS_FIELD, GLOBAL_ATTRIBUTES_FIELD};
 
@@ -35,11 +37,17 @@ pub struct ShardPart {
     pub filter: Option<Expr>,
     /// A filter on the stats columns that keeps only the rows with each needed variable.
     pub present: Option<Expr>,
+    /// The rows to read from each fragment, by fragment id, when a statistics table selected
+    /// them. The part then reads these rows and applies no Lance filter.
+    pub rows: Option<RowSelection>,
     /// The variables of this shard that the scan reads.
     pub read: Vec<String>,
     /// The source of each field of the projected schema in this shard.
     pub columns: Arc<[Column]>,
 }
+
+/// The row addresses to read from each fragment, by fragment id.
+pub type RowSelection = Arc<HashMap<u64, Arc<[u64]>>>;
 
 /// Reads its shard parts one after another and flattens each row onto its grid.
 pub struct LanceNdPartition {
@@ -80,7 +88,16 @@ impl fmt::Debug for LanceNdPartition {
         for part in &self.parts {
             let ids: Vec<u64> = part.fragments.iter().map(|fragment| fragment.id).collect();
             let filter = part.filter.as_ref().map(|e| e.to_string());
-            list.entry(&(&*part.name, ids, filter));
+            // The selected rows, as row offsets in their fragment.
+            let rows = part.rows.as_ref().map(|selection| {
+                let mut offsets = Vec::new();
+                for fragment in &part.fragments {
+                    let rows = selection.get(&fragment.id).map_or(&[][..], |r| &r[..]);
+                    offsets.extend(rows.iter().map(|address| address & u64::from(u32::MAX)));
+                }
+                offsets
+            });
+            list.entry(&(&*part.name, ids, filter, rows));
         }
         list.finish()
     }
@@ -278,6 +295,13 @@ impl PartReader {
     /// The lance-nd rows of the part.
     async fn rows(&self) -> Result<BoxStream<'static, Result<NdRecordBatch>>> {
         let part = &self.part;
+        if let Some(selection) = &part.rows {
+            let dataset = narrow(&part.dataset, &part.read, &part.columns, [None, None]);
+            // Lance cannot take rows without a column, so such a part scans its fragments.
+            if !dataset.schema().fields.is_empty() {
+                return self.taken(dataset, selection);
+            }
+        }
         let filters = [part.filter.as_ref(), part.present.as_ref()];
         let dataset = narrow(&part.dataset, &part.read, &part.columns, filters);
         let mut read = Vec::new();
@@ -299,6 +323,48 @@ impl PartReader {
         }
         let rows = scanner.try_into_stream().await.map_err(external)?;
         Ok(rows.map_err(external).boxed())
+    }
+
+    /// The rows of `selection` in the fragments of the part, read by row address from `dataset`.
+    /// `batch_rows` rows go in one take, and `read_ahead` takes run at the same time.
+    fn taken(
+        &self,
+        dataset: Dataset,
+        selection: &RowSelection,
+    ) -> Result<BoxStream<'static, Result<NdRecordBatch>>> {
+        let dataset = Arc::new(dataset);
+        let projection = ProjectionRequest::from_schema(dataset.schema().clone());
+        let plan = projection.into_projection_plan(Arc::clone(&dataset));
+        let plan = Arc::new(plan.map_err(external)?);
+        let mut addresses = Vec::new();
+        for fragment in &self.part.fragments {
+            if let Some(rows) = selection.get(&fragment.id) {
+                addresses.extend(rows.iter().copied());
+            }
+        }
+        let mut chunks = Vec::new();
+        for chunk in addresses.chunks(self.scan.batch_rows) {
+            chunks.push(chunk.to_vec());
+        }
+        let rows = stream::iter(chunks)
+            .map(move |chunk| {
+                let take = TakeBuilder::try_new_from_addresses(
+                    Arc::clone(&dataset),
+                    chunk,
+                    Arc::clone(&plan),
+                );
+                async move {
+                    let batch = take.map_err(external)?.execute().await.map_err(external)?;
+                    let rows = RowDecoder::try_new(&batch).map_err(external)?;
+                    rows.into_rows()
+                        .collect::<lance_nd::Result<Vec<_>>>()
+                        .map_err(external)
+                }
+            })
+            .buffered(self.scan.read_ahead)
+            .map_ok(|rows| stream::iter(rows.into_iter().map(Ok)))
+            .try_flatten();
+        Ok(rows.boxed())
     }
 
     /// The flat batches of `row`, or `None` for a row that the scan skips.

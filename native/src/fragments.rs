@@ -18,7 +18,7 @@ use beacon_plugin_sdk::datafusion::logical_expr::simplify::SimplifyContextBuilde
 use beacon_plugin_sdk::datafusion::logical_expr::utils::split_conjunction_owned;
 use beacon_plugin_sdk::datafusion::logical_expr::{Accumulator, Expr};
 use beacon_plugin_sdk::datafusion::optimizer::simplify_expressions::ExprSimplifier;
-use beacon_plugin_sdk::datafusion::physical_expr::create_physical_expr;
+use beacon_plugin_sdk::datafusion::physical_expr::{PhysicalExpr, create_physical_expr};
 use futures::TryStreamExt;
 use lance::Dataset;
 use lance::table::format::Fragment;
@@ -119,7 +119,7 @@ fn stats_field(dataset: &Dataset, name: &str) -> Option<Field> {
 }
 
 /// The parts of `expr` that `AND` joins.
-fn and_parts(expr: Option<&Expr>) -> Vec<Expr> {
+pub(crate) fn and_parts(expr: Option<&Expr>) -> Vec<Expr> {
     match expr {
         Some(expr) => split_conjunction_owned(expr.clone()),
         None => Vec::new(),
@@ -142,7 +142,7 @@ fn reads_only_stats(expr: &Expr) -> bool {
 
 /// `filter` as a filter on the stats columns of its variables. `None` when no part of the
 /// filter has bounds.
-fn pruned(dataset: &Dataset, filter: &Expr) -> Result<Option<Expr>> {
+pub(crate) fn pruned(dataset: &Dataset, filter: &Expr) -> Result<Option<Expr>> {
     let mut fields = Vec::new();
     for column in filter.column_refs() {
         let name = lance_nd::stats_column(&column.name);
@@ -410,7 +410,16 @@ pub async fn kept(
 fn matches(expr: Expr, fields: Vec<Field>, columns: Vec<ArrayRef>) -> Result<BooleanArray> {
     let schema = Arc::new(Schema::new(fields));
     let batch = RecordBatch::try_new(Arc::clone(&schema), columns)?;
-    let df_schema = Arc::new(DFSchema::try_from(schema)?);
+    let df_schema = DFSchema::try_from(schema)?;
+    let result = physical(expr, &df_schema)?
+        .evaluate(&batch)?
+        .into_array(batch.num_rows())?;
+    Ok(result.as_boolean().clone())
+}
+
+/// `expr` as a physical expression on `df_schema`.
+pub(crate) fn physical(expr: Expr, df_schema: &DFSchema) -> Result<Arc<dyn PhysicalExpr>> {
+    let df_schema = Arc::new(df_schema.clone());
     let props = ExecutionProps::new();
     // The types of a shard can differ from the types of the literals.
     let context = SimplifyContextBuilder::default()
@@ -418,8 +427,5 @@ fn matches(expr: Expr, fields: Vec<Field>, columns: Vec<ArrayRef>) -> Result<Boo
         .build();
     let expr = ExprSimplifier::new(context).coerce(expr, &df_schema)?;
     let planning = PhysicalPlanningContext::default();
-    let result = create_physical_expr(&expr, &df_schema, &props, &planning)?
-        .evaluate(&batch)?
-        .into_array(batch.num_rows())?;
-    Ok(result.as_boolean().clone())
+    create_physical_expr(&expr, &df_schema, &props, &planning)
 }
