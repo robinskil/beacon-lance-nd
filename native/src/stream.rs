@@ -270,7 +270,17 @@ fn narrow(
 }
 
 /// A view of `dataset` whose schema has only `fields`, a part of the stored fields.
-pub fn view(dataset: &Dataset, fields: Vec<LanceField>) -> Dataset {
+///
+/// The `attrs` child of each field is nullable in the view. With a non-nullable `attrs`, Lance
+/// cannot read a variable when a data file of the fragment lacks the attribute keys of the read.
+pub fn view(dataset: &Dataset, mut fields: Vec<LanceField>) -> Dataset {
+    for field in &mut fields {
+        for child in &mut field.children {
+            if child.name == ATTRS_FIELD {
+                child.nullable = true;
+            }
+        }
+    }
     // The data files keep all columns. Lance reads a column by its field id.
     let mut manifest = dataset.manifest.as_ref().clone();
     manifest.schema = lance::datatypes::Schema {

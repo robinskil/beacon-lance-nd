@@ -130,6 +130,34 @@ pub async fn write_fixture(dir: &Path) -> String {
     write_rows(dir, vec![row0(), row1(), row2()]).await
 }
 
+/// Writes two rows of `temperature (x=2)` in one fragment. Returns the URI.
+///
+/// Row `a` has no attributes and row `b` has `units = "K"`, so the fragment has two data files.
+/// The second data file holds only `temperature.attrs.units`, and row `a` is null in it.
+pub async fn write_split_variable(dir: &Path) -> String {
+    let uri = dir.join("table.lance").to_str().unwrap().to_string();
+    let make = |attributes: Attributes, id: &str| {
+        let values = Arc::new(Float32Array::from(vec![1.0, 2.0]));
+        let temperature = array(values, &[("x", 2)]).with_attributes(attributes);
+        row(vec![("temperature", temperature)], id)
+    };
+    let rows = [
+        Ok(make(Attributes::new(), "a")),
+        Ok(make(Attributes::new().with("units", "K"), "b")),
+    ];
+    let options = WriteOptions {
+        mode: WriteMode::Create,
+        // Each row goes to Lance alone, so the new attribute needs a new data file.
+        memory_limit: 1,
+        max_rows_per_group: 1,
+        ..WriteOptions::default()
+    };
+    Box::pin(lance_nd::write(&uri, stream::iter(rows), &options))
+        .await
+        .unwrap();
+    uri
+}
+
 /// A DataFusion session with the table types under their `STORED AS` names.
 pub fn session() -> SessionContext {
     let ctx = SessionContext::new();
