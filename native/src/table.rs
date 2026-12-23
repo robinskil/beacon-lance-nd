@@ -896,7 +896,7 @@ mod tests {
     use super::*;
     use crate::fixture::{
         array, field_type, floats, row, row0, row1, row2, session, write_fixture, write_pair,
-        write_rows, write_rows_with, write_shards,
+        write_rows, write_rows_with, write_shards, write_split_variable,
     };
 
     /// The CREATE statement of table `t` at `location`. `options` is the text in `OPTIONS (...)`.
@@ -998,6 +998,33 @@ mod tests {
         Box::pin(lance_nd::write(uri, stream::iter([Ok(row)]), &options))
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn query_reads_a_variable_in_two_data_files() {
+        let dir = tempdir().unwrap();
+        let ctx = open(&write_split_variable(dir.path()).await, "").await;
+        // Each row has two cells.
+        assert_eq!(rows(&ctx, "SELECT temperature FROM t").await, 4);
+        let units = "SELECT temperature FROM t WHERE \"temperature.units\" = 'K'";
+        assert_eq!(rows(&ctx, units).await, 2);
+    }
+
+    #[tokio::test]
+    async fn query_reads_an_attribute_that_a_fragment_lacks() {
+        let dir = tempdir().unwrap();
+        let make = |key: &str, id: &str| {
+            let attributes = Attributes::new().with(key, "K");
+            let temperature = floats(&[1.0, 2.0], "x").with_attributes(attributes);
+            row(vec![("temperature", temperature)], id)
+        };
+        // The data file of row `a` has no `units` key.
+        let rows_written = vec![make("long_name", "a"), make("units", "b")];
+        let ctx = open(&write_rows(dir.path(), rows_written).await, "").await;
+        let units = "SELECT temperature, \"temperature.units\" FROM t";
+        assert_eq!(rows(&ctx, units).await, 4);
+        let filtered = "SELECT temperature FROM t WHERE \"temperature.units\" = 'K'";
+        assert_eq!(rows(&ctx, filtered).await, 2);
     }
 
     #[tokio::test]
